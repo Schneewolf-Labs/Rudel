@@ -1,0 +1,145 @@
+import { describe, expect, test } from 'bun:test'
+import { type AssistantItem, applyFrame, type ChatItem, fromHistory } from '../web/src/lib/chat'
+import { escapeHtml, renderMarkdown } from '../web/src/lib/markdown'
+import { type Frame, readFrames, SseParser } from '../web/src/lib/sse'
+
+describe('SseParser', () => {
+  test('frames, ids, comments, CRLF and split chunks', () => {
+    const p = new SseParser()
+    const got = [
+      ...p.push(': open\n\ndata: {"t":"to'),
+      ...p.push('ken","v":"a"}\n\nid: x-1\r\ndata: {"t":"idle","v":null}\r\n\r\n: keepalive\n\n'),
+    ]
+    expect(got).toEqual([
+      { id: null, data: '{"t":"token","v":"a"}' },
+      { id: 'x-1', data: '{"t":"idle","v":null}' },
+    ])
+  })
+
+  test('readFrames skips junk and unknown shapes', async () => {
+    const body = new Response(
+      'data: {"t":"token","v":"hi"}\n\ndata: not json\n\ndata: {"v":1}\n\nevent: x\ndata: {"t":"run_end","v":{}}\n\n',
+    ).body as ReadableStream<Uint8Array>
+    const frames: Frame[] = []
+    await readFrames(body, (f) => frames.push(f))
+    expect(frames.map((f) => f.t)).toEqual(['token', 'run_end'])
+  })
+})
+
+describe('applyFrame', () => {
+  const f = (t: string, v: unknown): Frame => ({ t, v, id: null })
+
+  test('a run with reasoning, a tool and a reply', () => {
+    const items: ChatItem[] = [{ kind: 'user', text: 'hi' }]
+    const frames = [
+      f('queued', 1),
+      f('run_start', { message: 'hi' }),
+      f('reasoning', 'hmm'),
+      f('tool_input', { name: 'read_file', chars: 20, path: 'a.ts' }),
+      f('tool', [{ name: 'read_file', args: '{"path":"a.ts"}' }]),
+      f('tool_done', { name: 'read_file', success: true, args: '{"path":"a.ts"}', output: 'x' }),
+      f('turn', { model: 'm' }),
+      f('token', 'Hel'),
+      f('token', 'lo'),
+      f('some_future_frame', 1),
+    ]
+    for (const fr of frames) expect(applyFrame(items, fr)).toBe('continue')
+    expect(applyFrame(items, f('run_end', { content: 'Hello', aborted: false }))).toBe('end')
+    expect(items).toHaveLength(2)
+    const a = items[1] as AssistantItem
+    expect(a).toMatchObject({
+      text: 'Hello',
+      reasoning: 'hmm',
+      queued: null,
+      live: false,
+      pending: null,
+    })
+    expect(a.tools).toEqual([
+      { name: 'read_file', args: '{"path":"a.ts"}', status: 'ok', output: 'x' },
+    ])
+  })
+
+  test('run_end content fills in when no tokens streamed; error ends', () => {
+    const items: ChatItem[] = []
+    applyFrame(items, f('run_end', { content: 'done', aborted: true, awaiting: true }))
+    expect(items[0]).toMatchObject({ text: 'done', aborted: true, awaiting: true })
+    applyFrame(items, f('token', 'x'))
+    expect(applyFrame(items, f('error', 'boom'))).toBe('end')
+    expect(items[1]).toMatchObject({ text: 'x', error: 'boom', live: false })
+  })
+
+  test('idle ends, gap asks for a refetch', () => {
+    expect(applyFrame([], f('idle', null))).toBe('end')
+    expect(applyFrame([], f('gap', null))).toBe('gap')
+  })
+
+  test('fromHistory', () => {
+    const items = fromHistory([
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'hello' },
+      { role: 'assistant', content: '[{"type":"tool_use"}]' },
+      { role: 'tool', content: 'output' },
+    ])
+    expect(items.map((i) => i.kind)).toEqual(['user', 'assistant', 'raw', 'raw'])
+  })
+})
+
+describe('renderMarkdown', () => {
+  test('escapes raw HTML', () => {
+    const html = renderMarkdown('<script>alert(1)</script> <img src=x onerror=alert(1)>')
+    expect(html).not.toContain('<script')
+    expect(html).not.toContain('<img')
+    expect(html).toContain('&lt;script&gt;')
+  })
+
+  test('links: only http(s)/mailto, attributes escaped', () => {
+    expect(renderMarkdown('[x](javascript:alert(1))')).not.toContain('href')
+    expect(renderMarkdown('[x](data:text/html,hi)')).not.toContain('href')
+    const ok = renderMarkdown('[site](https://example.com/?a=1&b="2")')
+    expect(ok).toContain('href="https://example.com/?a=1&amp;b=&quot;2&quot;"')
+    expect(ok).toContain('rel="noopener noreferrer nofollow"')
+    expect(renderMarkdown('see https://example.com.')).toContain(
+      '<a href="https://example.com" target="_blank"',
+    )
+  })
+
+  test('code is not formatted and stays escaped', () => {
+    expect(renderMarkdown('`**a** <b>`')).toBe('<p><code>**a** &lt;b&gt;</code></p>')
+    const fenced = renderMarkdown('```ts\nconst a = 1 < 2\n```')
+    expect(fenced).toBe('<pre data-lang="ts"><code>const a = 1 &lt; 2</code></pre>')
+    // Unclosed fence while streaming.
+    expect(renderMarkdown('```\npartial')).toContain('<pre><code>partial</code></pre>')
+  })
+
+  test('blocks and inline', () => {
+    const html = renderMarkdown(
+      '# Title\n\n**bold** and *it* and ~~no~~\n\n- a\n- b\n\n1. one\n2. two\n\n> quoted\n\n---',
+    )
+    expect(html).toContain('<h3>Title</h3>')
+    expect(html).toContain('<strong>bold</strong> and <em>it</em> and <del>no</del>')
+    expect(html).toContain('<ul><li>a</li><li>b</li></ul>')
+    expect(html).toContain('<ol><li>one</li><li>two</li></ol>')
+    expect(html).toContain('<blockquote><p>quoted</p></blockquote>')
+    expect(html).toContain('<hr>')
+  })
+
+  test('snake_case is not italic; placeholders cannot be forged', () => {
+    expect(renderMarkdown('my_var_name')).toBe('<p>my_var_name</p>')
+    expect(renderMarkdown('\uE0000\uE000 `x`')).toBe('<p>0 <code>x</code></p>')
+  })
+
+  test('escapeHtml', () => {
+    expect(escapeHtml(`<a href="x" onclick='y'>&`)).toBe(
+      '&lt;a href=&quot;x&quot; onclick=&#39;y&#39;&gt;&amp;',
+    )
+  })
+})
+
+describe('askPath', () => {
+  test('keeps task ask ids matchable by egirl, encodes the rest', async () => {
+    // api.ts touches no DOM at import time, so it loads under bun.
+    const { askPath } = await import('../web/src/lib/api')
+    expect(askPath('emma', 'task:08ec', 'reply')).toBe('/api/agents/emma/asks/task:08ec/reply')
+    expect(askPath('emma', 'a/b?c', 'dismiss')).toBe('/api/agents/emma/asks/a%2Fb%3Fc/dismiss')
+  })
+})

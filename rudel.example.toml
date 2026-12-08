@@ -1,0 +1,50 @@
+# Rudel configuration. Copy to rudel.toml (gitignored) and fill in.
+#
+# Any string secret can be written inline or as "env:NAME" to read it from the environment.
+# Environment overrides: RUDEL_CONFIG (this file's path), RUDEL_HOST, RUDEL_PORT,
+# RUDEL_PASSWORD, RUDEL_SESSION_SECRET, RUDEL_WALD_URL, RUDEL_WALD_TOKEN.
+
+# Per-agent timeout (ms) for the Decisions and Pack fan-out, and for proxied requests until the
+# agent sends headers. One slow agent never holds up the others.
+agent_timeout_ms = 4000
+
+[server]
+host = "127.0.0.1"   # "0.0.0.0" to serve the LAN
+port = 8420
+static_dir = "dist"  # the built PWA (`bun run build`)
+
+# HTTPS. Needed to install the PWA on a phone (service workers need a secure context) and,
+# later, for web push. Plain HTTP is fine for local dev on localhost.
+# [server.tls]
+# cert = "/path/to/fullchain.pem"
+# key = "/path/to/privkey.pem"
+
+[auth]
+# The lead's login. At least 8 characters.
+password = "env:RUDEL_PASSWORD"
+# HMAC key for the session cookie. When unset, a random one is made at startup and every
+# login ends when rudel restarts.
+# session_secret = "env:RUDEL_SESSION_SECRET"
+session_ttl_hours = 720
+# secure_cookie = true   # defaults to true when [server.tls] is set
+
+# The agent directory. Rudel reads GET /agents with this bearer token (from `wald-token`).
+[wald]
+url = "http://wald.example:8000"
+token = "env:WALD_TOKEN"
+timeout_ms = 3000
+cache_ms = 30000
+
+# Per-agent settings, keyed by Wald slug. `endpoint` is the agent's egirl API base URL and
+# overrides Wald's endpoint_url (most agents don't publish one yet). `token` is that API's
+# EGIRL_API_TOKEN or a device token from `egirl pair --scope admin` (a `chat` device can deny
+# code-agent permission requests but not allow them).
+# An agent listed here but not in Wald still shows up, as status "active".
+[agents.emma]
+endpoint = "http://emma.example:3000"
+token = "env:EMMA_TOKEN"
+
+[agents.luna]
+endpoint = "http://luna.example:3000"
+token = "env:LUNA_TOKEN"
+timeout_ms = 6000
