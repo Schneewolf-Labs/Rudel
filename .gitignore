@@ -1,0 +1,16 @@
+node_modules/
+dist/
+# Local configuration holds the lead password, the Wald token and agent tokens.
+rudel.toml
+*.local.toml
+.env
+.env.*
+!.env.example
+# TLS material
+*.pem
+*.key
+*.crt
+.DS_Store
+
+# local screenshots / scratch
+.scratch/
