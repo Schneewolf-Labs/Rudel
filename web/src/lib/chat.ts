@@ -27,6 +27,7 @@ export interface AssistantItem {
   live: boolean
   aborted: boolean
   awaiting: boolean
+  turnLimitReached: boolean
   error: string | null
 }
 
@@ -55,6 +56,7 @@ export function newAssistant(): AssistantItem {
     live: true,
     aborted: false,
     awaiting: false,
+    turnLimitReached: false,
     error: null,
   }
 }
@@ -139,10 +141,16 @@ export function applyFrame(items: ChatItem[], f: Frame): FrameResult {
       return 'continue'
     case 'run_end': {
       const a = openAssistant(items)
-      const v = (f.v ?? {}) as { content?: unknown; aborted?: unknown; awaiting?: unknown }
+      const v = (f.v ?? {}) as {
+        content?: unknown
+        aborted?: unknown
+        awaiting?: unknown
+        turn_limit_reached?: unknown
+      }
       if (!a.text && typeof v.content === 'string') a.text = v.content
       a.aborted = v.aborted === true
       a.awaiting = v.awaiting === true
+      a.turnLimitReached = v.turn_limit_reached === true
       a.live = false
       a.pending = null
       for (const t of a.tools) if (t.status === 'running') t.status = 'failed'
@@ -181,7 +189,7 @@ export function fromHistory(messages: Array<{ role?: unknown; content?: unknown 
     const content = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')
     if (role === 'user') items.push({ kind: 'user', text: content })
     else if (role === 'assistant' && !looksStructured(content)) {
-      items.push({ ...newAssistant(), text: content, live: false })
+      if (content.trim()) items.push({ ...newAssistant(), text: content, live: false })
     } else if (content.trim()) items.push({ kind: 'raw', role, text: content })
   }
   return items

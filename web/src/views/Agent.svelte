@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
   import { agentPath, getJson, newSessionId, type PackAgent, type SessionRow, timeAgo } from '../lib/api'
   import { go, href } from '../lib/router.svelte'
 
@@ -9,22 +9,36 @@
   let sessions = $state<SessionRow[]>([])
   let error = $state<string | null>(null)
   let loaded = $state(false)
+  let ctrl: AbortController | null = null
 
   async function load() {
+    ctrl?.abort()
+    const c = new AbortController()
+    ctrl = c
     error = null
     try {
-      const dir = await getJson<{ agents: PackAgent[] }>('/api/agents')
+      const dir = await getJson<{ agents: PackAgent[] }>('/api/agents', c.signal)
+      if (c.signal.aborted) return
       agent = dir.agents.find((a) => a.slug === slug) ?? null
-      const res = await getJson<{ sessions: SessionRow[] }>(agentPath(slug, '/sessions?limit=50'))
+      const res = await getJson<{ sessions: SessionRow[] }>(
+        agentPath(slug, '/sessions?limit=50'),
+        c.signal,
+      )
+      if (c.signal.aborted) return
       sessions = res.sessions
     } catch (err) {
+      if (c.signal.aborted) return
       error = (err as Error).message
     } finally {
-      loaded = true
+      if (ctrl === c) {
+        ctrl = null
+        loaded = true
+      }
     }
   }
 
   onMount(load)
+  onDestroy(() => ctrl?.abort())
 
   function startNew() {
     go({ name: 'chat', slug, session: newSessionId() })

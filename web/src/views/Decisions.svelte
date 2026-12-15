@@ -11,29 +11,48 @@
   let loadError = $state<string | null>(null)
   let loaded = $state(false)
   let timer: ReturnType<typeof setTimeout> | undefined
+  let ctrl: AbortController | null = null
+  let seq = 0
   let stopped = false
 
   async function refresh() {
     clearTimeout(timer)
+    ctrl?.abort()
+    const c = new AbortController()
+    ctrl = c
+    const id = ++seq
     try {
       const res = await getJson<{ asks: Ask[]; errors: AgentError[]; wald_error: string | null }>(
         '/api/asks',
+        c.signal,
       )
+      if (id !== seq || c.signal.aborted) return
       asks = res.asks
       errors = res.errors
       waldError = res.wald_error
       loadError = null
     } catch (err) {
+      if (id !== seq || c.signal.aborted) return
       loadError = (err as Error).message
     } finally {
-      loaded = true
-      if (!stopped) timer = setTimeout(refresh, POLL_MS)
+      if (id === seq) {
+        ctrl = null
+        loaded = true
+        if (!stopped && document.visibilityState === 'visible') {
+          clearTimeout(timer)
+          timer = setTimeout(refresh, POLL_MS)
+        }
+      }
     }
   }
 
   function onVisibility() {
     if (document.visibilityState === 'visible') refresh()
-    else clearTimeout(timer)
+    else {
+      clearTimeout(timer)
+      ctrl?.abort()
+      ctrl = null
+    }
   }
 
   function settled(ask: Ask) {
@@ -49,6 +68,7 @@
   onDestroy(() => {
     stopped = true
     clearTimeout(timer)
+    ctrl?.abort()
     document.removeEventListener('visibilitychange', onVisibility)
   })
 </script>
