@@ -117,6 +117,12 @@ function httpUrl(v: string, path: string): string {
   if (u.protocol !== 'http:' && u.protocol !== 'https:') {
     throw new ConfigError(`${path} must be an http(s) URL`)
   }
+  if (u.username || u.password) {
+    throw new ConfigError(`${path} must not include credentials`)
+  }
+  if (u.search || u.hash) {
+    throw new ConfigError(`${path} must not include a query string or fragment`)
+  }
   return v.replace(/\/+$/, '')
 }
 

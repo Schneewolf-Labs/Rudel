@@ -13,11 +13,14 @@ describe('parseProxyPath', () => {
     expect(parseProxyPath('/api/agents/emma/info')).toEqual({ slug: 'emma', path: '/info' })
   })
 
-  test('rejects bad slugs and dot segments', () => {
+  test('rejects bad slugs, dot segments, encoded slashes, and control characters', () => {
     expect(parseProxyPath('/api/agents/emma')).toBeNull()
     expect(parseProxyPath('/api/agents/../info')).toBeNull()
     expect(parseProxyPath('/api/agents/emma/sessions/%2e%2e/x')).toBeNull()
     expect(parseProxyPath('/api/agents/emma/%2E/info')).toBeNull()
+    expect(parseProxyPath('/api/agents/emma/sessions/a%2fb')).toBeNull()
+    expect(parseProxyPath('/api/agents/emma/sessions/a%5cb')).toBeNull()
+    expect(parseProxyPath('/api/agents/emma/sessions/a%00b')).toBeNull()
   })
 
   test('allowlist', () => {
@@ -132,5 +135,55 @@ describe('proxy through a running rudel', () => {
 
   test('static: no build is a 404, not a crash', async () => {
     expect((await fetch(`${base}/`)).status).toBe(404)
+  })
+
+  test('rejects oversized proxy bodies with 413 and lifts idleTimeout up front for /chat', async () => {
+    const { DirectoryService } = await import('../server/directory')
+    const { proxyToAgent } = await import('../server/proxy')
+    const dir = new DirectoryService(
+      testConfig({ agents: { emma: { endpoint: emma.url, token: 'emma-secret' } } }),
+    )
+    const chatUrl = new URL('http://rudel.test/api/agents/emma/chat')
+    const big = new Request(chatUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': '20000000' },
+      body: '{}',
+    })
+    const tooBig = await proxyToAgent(big, chatUrl, dir)
+    expect(tooBig.status).toBe(413)
+
+    let streamLifted = false
+    const chatReq = new Request(chatUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'hi', stream: true, session_id: 'api:lift' }),
+    })
+    const ok = await proxyToAgent(chatReq, chatUrl, dir, {
+      onStream: () => {
+        streamLifted = true
+      },
+    })
+    expect(ok.status).toBe(200)
+    expect(streamLifted).toBe(true)
+    await ok.text()
+  })
+
+  test('reports client abort as 499 instead of 504 timeout', async () => {
+    const { DirectoryService } = await import('../server/directory')
+    const { proxyToAgent } = await import('../server/proxy')
+    const slow = fakeEgirl({ name: 'slow', delayMs: 2000 })
+    try {
+      const dir = new DirectoryService(
+        testConfig({ agents: { slow: { endpoint: slow.url, timeout_ms: 2000 } } }),
+      )
+      const ac = new AbortController()
+      const infoUrl = new URL('http://rudel.test/api/agents/slow/info')
+      const req = new Request(infoUrl, { signal: ac.signal })
+      setTimeout(() => ac.abort(), 30)
+      const res = await proxyToAgent(req, infoUrl, dir)
+      expect(res.status).toBe(499)
+    } finally {
+      slow.stop()
+    }
   })
 })

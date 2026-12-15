@@ -46,7 +46,13 @@ export function readCookie(req: Request, name: string): string | null {
   for (const part of header.split(';')) {
     const eq = part.indexOf('=')
     if (eq < 0) continue
-    if (part.slice(0, eq).trim() === name) return decodeURIComponent(part.slice(eq + 1).trim())
+    if (part.slice(0, eq).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim())
+      } catch {
+        return null
+      }
+    }
   }
   return null
 }
@@ -73,17 +79,43 @@ export class LoginLimiter {
   constructor(
     private max = 5,
     private windowMs = 60_000,
+    private maxKeys = 1000,
   ) {}
 
-  blocked(key: string, now = Date.now()): boolean {
+  private prune(key: string, now: number): number[] {
     const recent = (this.failures.get(key) ?? []).filter((t) => now - t < this.windowMs)
     if (recent.length === 0) this.failures.delete(key)
     else this.failures.set(key, recent)
-    return recent.length >= this.max
+    return recent
+  }
+
+  private sweep(now: number): void {
+    for (const [k, list] of this.failures) {
+      const recent = list.filter((t) => now - t < this.windowMs)
+      if (recent.length === 0) this.failures.delete(k)
+      else this.failures.set(k, recent)
+    }
+    while (this.failures.size >= this.maxKeys) {
+      const oldest = this.failures.keys().next().value
+      if (oldest === undefined) break
+      this.failures.delete(oldest)
+    }
+  }
+
+  blocked(key: string, now = Date.now()): boolean {
+    return this.prune(key, now).length >= this.max
+  }
+
+  retryAfterSeconds(key: string, now = Date.now()): number {
+    const recent = this.prune(key, now)
+    if (recent.length < this.max) return 0
+    const oldest = recent[0] as number
+    return Math.max(1, Math.ceil((this.windowMs - (now - oldest)) / 1000))
   }
 
   fail(key: string, now = Date.now()): void {
-    const list = this.failures.get(key) ?? []
+    if (!this.failures.has(key) && this.failures.size >= this.maxKeys) this.sweep(now)
+    const list = this.prune(key, now)
     list.push(now)
     this.failures.set(key, list)
   }

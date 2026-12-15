@@ -13,7 +13,9 @@ import {
 import type { RudelConfig } from './config'
 import { DirectoryService } from './directory'
 import { collectAsks, collectPack } from './fanout'
-import { proxyToAgent } from './proxy'
+import { BodyTooLargeError, proxyToAgent, readBodyCapped } from './proxy'
+
+const MAX_LOGIN_BODY_BYTES = 4096
 
 /** The subset of Bun's Server the handler uses, so tests can pass a stub. */
 export interface ServerLike {
@@ -60,12 +62,25 @@ export function createApp(config: RudelConfig, directory = new DirectoryService(
 
   async function login(req: Request, server: ServerLike): Promise<Response> {
     const ip = server.requestIP(req)?.address ?? 'unknown'
-    if (limiter.blocked(ip)) {
-      return json(429, { error: 'too many attempts; wait a minute' }, { 'retry-after': '60' })
+    const now = Date.now()
+    if (limiter.blocked(ip, now)) {
+      const wait = limiter.retryAfterSeconds(ip, now)
+      return json(
+        429,
+        { error: 'too many attempts; wait a minute' },
+        { 'retry-after': String(wait) },
+      )
+    }
+    let raw: Uint8Array
+    try {
+      raw = await readBodyCapped(req, MAX_LOGIN_BODY_BYTES)
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) return json(413, { error: 'request body too large' })
+      throw err
     }
     let body: { password?: unknown }
     try {
-      body = (await req.json()) as { password?: unknown }
+      body = JSON.parse(new TextDecoder().decode(raw)) as { password?: unknown }
     } catch {
       return json(400, { error: 'expected JSON { password }' })
     }
@@ -131,16 +146,29 @@ export function createApp(config: RudelConfig, directory = new DirectoryService(
     })
   }
 
+  async function auth(req: Request, path: string, server: ServerLike): Promise<Response> {
+    if (path === '/auth/login') {
+      if (req.method !== 'POST') return json(405, { error: 'method not allowed' })
+      return login(req, server)
+    }
+    if (path === '/auth/logout') {
+      if (req.method !== 'POST') return json(405, { error: 'method not allowed' })
+      if (req.headers.get(CSRF_HEADER) !== '1') {
+        return json(403, { error: `missing ${CSRF_HEADER} header` })
+      }
+      return json(200, { ok: true }, { 'set-cookie': clearCookie(config) })
+    }
+    if (path === '/auth/me') {
+      if (req.method !== 'GET') return json(405, { error: 'method not allowed' })
+      return json(200, { authenticated: isAuthenticated(config, req) })
+    }
+    return json(404, { error: 'not found' })
+  }
+
   async function handle(req: Request, server: ServerLike): Promise<Response> {
     const url = new URL(req.url)
     const p = url.pathname
-    if (p === '/auth/login' && req.method === 'POST') return login(req, server)
-    if (p === '/auth/logout' && req.method === 'POST') {
-      return json(200, { ok: true }, { 'set-cookie': clearCookie(config) })
-    }
-    if (p === '/auth/me' && req.method === 'GET') {
-      return json(200, { authenticated: isAuthenticated(config, req) })
-    }
+    if (p === '/auth' || p.startsWith('/auth/')) return auth(req, p, server)
     if (p === '/api' || p.startsWith('/api/')) return api(req, url, server)
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       return new Response('method not allowed', { status: 405 })
@@ -155,7 +183,7 @@ export function createApp(config: RudelConfig, directory = new DirectoryService(
         return withSecurity(await handle(req, server))
       } catch (err) {
         console.error('[rudel]', err)
-        return withSecurity(json(500, { error: (err as Error).message }))
+        return withSecurity(json(500, { error: 'internal server error' }))
       }
     },
   }
