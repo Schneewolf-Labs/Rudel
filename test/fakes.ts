@@ -16,6 +16,13 @@ export interface FakeEgirlOptions {
   /** Return a 302 redirect to this Location on every request. */
   redirectTo?: string
   features?: string[]
+  /**
+   * The halt switch (egirl #354). Unset: the agent predates it and /halt is a 404, like most
+   * of the pack today. Set: GET /halt, POST /halt and POST /resume work and mutate it.
+   */
+  halt?: { halted: boolean; reason?: string | null }
+  /** Answer every /halt and /resume request with this status (e.g. 403 for a chat token). */
+  haltStatus?: number
 }
 
 export interface FakeEgirl {
@@ -50,6 +57,27 @@ export function fakeEgirl(opts: FakeEgirlOptions): FakeEgirl {
         return Response.json({ error: 'unauthorized' }, { status: 401 })
       }
       const p = url.pathname
+      if (p === '/halt' || p === '/resume') {
+        if (opts.haltStatus) {
+          return Response.json({ error: 'admin scope required' }, { status: opts.haltStatus })
+        }
+        const h = opts.halt
+        const ok = (req.method === 'GET' && p === '/halt') || req.method === 'POST'
+        if (!h || !ok) return Response.json({ error: 'not found' }, { status: 404 })
+        if (req.method === 'POST') {
+          const reason = body ? ((JSON.parse(body) as { reason?: string }).reason ?? null) : null
+          if (p === '/halt' && !h.halted) Object.assign(h, { halted: true, reason, at: Date.now() })
+          if (p === '/resume' && h.halted)
+            Object.assign(h, { halted: false, reason, at: Date.now() })
+        }
+        return Response.json({
+          halted: h.halted,
+          at: (h as { at?: number }).at ?? null,
+          by: 'api',
+          reason: h.reason ?? null,
+          source: 'local',
+        })
+      }
       if (p === '/info') {
         return Response.json({
           name: opts.name,
@@ -118,23 +146,44 @@ export function sse(frames: unknown[], opts: { gapMs?: number; ids?: boolean } =
   })
 }
 
+export interface FakeWaldOptions {
+  token?: string
+  /** Answer every request with this status. */
+  status?: number
+  redirectTo?: string
+  /** Fail single routes: `'GET /decisions': 500`. Keys are method, space, pathname. */
+  fail?: Record<string, number>
+  /** Active work (GET /work without status). */
+  work?: unknown[]
+  /** Backlog items, or 'unsupported' for a Wald without #20 (status=backlog is a 422). */
+  backlog?: unknown[] | 'unsupported'
+  decisions?: unknown[]
+  search?: unknown[]
+  wiki?: unknown[]
+  resources?: unknown[]
+}
+
 export interface FakeWald {
   url: string
   auths: Array<string | null>
+  requests: Array<{ method: string; path: string; body: string }>
+  /** Bodies POSTed to /decisions. */
+  logged: Array<Record<string, unknown>>
   stop(): void
 }
 
-export function fakeWald(
-  agents: unknown[],
-  opts: { token?: string; status?: number; redirectTo?: string } = {},
-): FakeWald {
+export function fakeWald(agents: unknown[], opts: FakeWaldOptions = {}): FakeWald {
   const auths: Array<string | null> = []
+  const requests: FakeWald['requests'] = []
+  const logged: FakeWald['logged'] = []
   const server = Bun.serve({
     port: 0,
     hostname: '127.0.0.1',
-    fetch(req) {
+    async fetch(req) {
       const url = new URL(req.url)
+      const body = req.method === 'POST' ? await req.text() : ''
       auths.push(req.headers.get('authorization'))
+      requests.push({ method: req.method, path: url.pathname + url.search, body })
       if (opts.redirectTo) {
         return new Response(null, { status: 302, headers: { location: opts.redirectTo } })
       }
@@ -142,11 +191,49 @@ export function fakeWald(
       if (opts.token && req.headers.get('authorization') !== `Bearer ${opts.token}`) {
         return Response.json({ detail: 'authentication required' }, { status: 401 })
       }
-      if (url.pathname === '/agents') return Response.json(agents)
+      const p = url.pathname
+      const forced = opts.fail?.[`${req.method} ${p}`]
+      if (forced) return Response.json({ detail: 'forced failure' }, { status: forced })
+      if (p === '/agents') return Response.json(agents)
+      if (p === '/work') {
+        const status = url.searchParams.get('status')
+        if (status === 'backlog') {
+          if (opts.backlog === 'unsupported' || opts.backlog === undefined) {
+            return Response.json({ detail: "invalid status 'backlog'" }, { status: 422 })
+          }
+          return Response.json(opts.backlog)
+        }
+        return Response.json(opts.work ?? [])
+      }
+      if (p === '/decisions' && req.method === 'POST') {
+        const d = JSON.parse(body) as Record<string, unknown>
+        logged.push(d)
+        return Response.json({ id: crypto.randomUUID(), ...d }, { status: 201 })
+      }
+      if (p === '/decisions') return Response.json(opts.decisions ?? [])
+      if (p === '/search') {
+        return Response.json({ query: url.searchParams.get('q'), hits: opts.search ?? [] })
+      }
+      if (p === '/wiki') return Response.json(opts.wiki ?? [])
+      if (p === '/resources') return Response.json(opts.resources ?? [])
+      const page = /^\/(wiki|resources)\/([^/]+)$/.exec(p)
+      if (page) {
+        const list = (page[1] === 'wiki' ? opts.wiki : opts.resources) ?? []
+        const slug = decodeURIComponent(page[2] as string)
+        const hit = list.find((x) => (x as { slug?: string }).slug === slug)
+        if (hit) return Response.json(hit)
+        return Response.json({ detail: `'${slug}' not found` }, { status: 404 })
+      }
       return Response.json({ detail: 'Not Found' }, { status: 404 })
     },
   })
-  return { url: `http://127.0.0.1:${server.port}`, auths, stop: () => server.stop(true) }
+  return {
+    url: `http://127.0.0.1:${server.port}`,
+    auths,
+    requests,
+    logged,
+    stop: () => server.stop(true),
+  }
 }
 
 export function waldAgent(slug: string, extra: Record<string, unknown> = {}) {
@@ -172,6 +259,27 @@ export const PASSWORD = 'correct horse battery'
 
 export function testConfig(raw: Record<string, unknown>): RudelConfig {
   return parseConfig({ auth: { password: PASSWORD, session_secret: 'test-secret' }, ...raw }, {})
+}
+
+/** Start a rudel on port 0 and log in. */
+export async function rudelWithLogin(raw: Record<string, unknown>) {
+  const { startServer } = await import('../server/index')
+  const config = testConfig({ server: { port: 0, static_dir: '/nonexistent' }, ...raw })
+  const { server } = startServer(config)
+  const base = `http://127.0.0.1:${server.port}`
+  const res = await fetch(`${base}/auth/login`, {
+    method: 'POST',
+    body: JSON.stringify({ password: PASSWORD }),
+  })
+  const cookie = (res.headers.get('set-cookie') ?? '').split(';')[0] as string
+  const get = (path: string) => fetch(`${base}${path}`, { headers: { cookie } })
+  const post = (path: string, body?: unknown, headers: Record<string, string> = {}) =>
+    fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-rudel': '1', ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+  return { base, cookie, get, post, stop: () => server.stop(true) }
 }
 
 /** A ServerLike stub for calling app.fetch directly. */

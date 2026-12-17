@@ -1,10 +1,18 @@
 /** Calls to one agent's egirl API, with its token and a timeout. */
 import type { AgentTarget } from './directory'
 
+/**
+ * What went wrong, for callers that sort failures: the agent answered with an error status
+ * (`http`), couldn't be reached (`unreachable`: no endpoint, network error), took too long
+ * (`timeout`), or answered with a redirect Rudel won't follow (`redirect`).
+ */
+export type UpstreamErrorKind = 'http' | 'unreachable' | 'timeout' | 'redirect'
+
 export class UpstreamError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly kind: UpstreamErrorKind = 'http',
   ) {
     super(message)
     this.name = 'UpstreamError'
@@ -16,18 +24,38 @@ export function authHeaders(target: AgentTarget): Record<string, string> {
 }
 
 /** GET a JSON route on the agent. Throws UpstreamError on timeout, network error or non-2xx. */
-export async function getJson<T>(
+export function getJson<T>(target: AgentTarget, path: string, signal?: AbortSignal): Promise<T> {
+  return requestJson<T>(target, 'GET', path, undefined, signal)
+}
+
+/** POST a JSON body to the agent. Same errors as getJson. */
+export function postJson<T>(
   target: AgentTarget,
   path: string,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  return requestJson<T>(target, 'POST', path, body, signal)
+}
+
+async function requestJson<T>(
+  target: AgentTarget,
+  method: 'GET' | 'POST',
+  path: string,
+  body: unknown,
   signal?: AbortSignal,
 ): Promise<T> {
   if (!target.baseUrl) {
-    throw new UpstreamError(target.agent.unreachable_reason ?? 'unreachable', 503)
+    throw new UpstreamError(target.agent.unreachable_reason ?? 'unreachable', 503, 'unreachable')
   }
+  const headers: Record<string, string> = { accept: 'application/json', ...authHeaders(target) }
+  if (body !== undefined) headers['content-type'] = 'application/json'
   let res: Response
   try {
     res = await fetch(`${target.baseUrl}${path}`, {
-      headers: { accept: 'application/json', ...authHeaders(target) },
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal: signal ?? AbortSignal.timeout(target.timeoutMs),
       redirect: 'manual',
     })
@@ -36,13 +64,13 @@ export async function getJson<T>(
   }
   if (res.status >= 300 && res.status < 400) {
     await res.body?.cancel()
-    throw new UpstreamError(`${path} redirected (${res.status})`, 502)
+    throw new UpstreamError(`${path} redirected (${res.status})`, 502, 'redirect')
   }
   if (!res.ok) {
     let detail = ''
     try {
-      const body = (await res.json()) as { error?: unknown }
-      if (typeof body.error === 'string') detail = `: ${body.error}`
+      const b = (await res.json()) as { error?: unknown }
+      if (typeof b.error === 'string') detail = `: ${b.error}`
     } catch {
       // not JSON
     }
@@ -54,7 +82,7 @@ export async function getJson<T>(
 export function describeFetchError(err: unknown, target: AgentTarget): UpstreamError {
   const e = err as Error
   if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
-    return new UpstreamError(`timed out after ${target.timeoutMs} ms`, 504)
+    return new UpstreamError(`timed out after ${target.timeoutMs} ms`, 504, 'timeout')
   }
-  return new UpstreamError(`unreachable: ${e?.message ?? String(err)}`, 502)
+  return new UpstreamError(`unreachable: ${e?.message ?? String(err)}`, 502, 'unreachable')
 }

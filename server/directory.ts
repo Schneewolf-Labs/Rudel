@@ -4,6 +4,7 @@
  * config override or from Wald's `endpoint_url`.
  */
 import type { RudelConfig } from './config'
+import { waldRequest } from './wald'
 
 export interface AgentRuntimeCard {
   operator: string | null
@@ -27,6 +28,8 @@ export interface WaldAgent {
 
 export interface PackAgent {
   slug: string
+  /** Wald's id for the agent (search hits name agents by id), or null for config-only ones. */
+  wald_id: string | null
   name: string
   description: string
   capabilities: string[]
@@ -91,19 +94,7 @@ function asWaldAgent(v: unknown): WaldAgent | null {
 export async function fetchWaldAgents(config: RudelConfig): Promise<WaldAgent[]> {
   const wald = config.wald
   if (!wald) return []
-  const headers: Record<string, string> = { accept: 'application/json' }
-  if (wald.token) headers.authorization = `Bearer ${wald.token}`
-  const res = await fetch(`${wald.url}/agents`, {
-    headers,
-    signal: AbortSignal.timeout(wald.timeoutMs),
-    redirect: 'manual',
-  })
-  if (res.status >= 300 && res.status < 400) {
-    await res.body?.cancel()
-    throw new Error(`Wald redirected (${res.status})`)
-  }
-  if (!res.ok) throw new Error(`Wald answered ${res.status}`)
-  const body = (await res.json()) as unknown
+  const body = await waldRequest<unknown>(wald, 'GET', '/agents')
   if (!Array.isArray(body)) throw new Error('Wald /agents did not return a list')
   return body.map(asWaldAgent).filter((a): a is WaldAgent => a !== null)
 }
@@ -150,6 +141,7 @@ export function buildDirectory(
     return {
       agent: {
         slug,
+        wald_id: w?.id ?? null,
         name: o.name ?? w?.name ?? slug,
         description: o.description ?? w?.description ?? '',
         capabilities: w?.capabilities ?? [],
@@ -214,7 +206,7 @@ export class DirectoryService {
       this.lastGood = await fetchWaldAgents(this.config)
       this.lastError = null
     } catch (err) {
-      this.lastError = `Wald unavailable: ${(err as Error).message}`
+      this.lastError = `Wald unavailable: ${(err as Error).message.replace(/^Wald /, '')}`
     }
     this.fetchedAt = Date.now()
     return buildDirectory(this.config, this.lastGood, this.lastError)

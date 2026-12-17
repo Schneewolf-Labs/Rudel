@@ -4,7 +4,8 @@
  * `GET /sessions/:id/events`) reaches the phone frame by frame.
  *
  * Only the routes a chat client needs are forwarded (egirl's `chat` device scope, minus
- * push): nothing that deletes history or reconfigures an agent goes through Rudel in v0.
+ * push), plus reading the halt switch: nothing that deletes history or reconfigures an agent
+ * goes through the proxy.
  */
 import type { AgentTarget, DirectoryService } from './directory'
 import { authHeaders, describeFetchError } from './upstream'
@@ -21,6 +22,9 @@ export const ALLOWED_ROUTES: Array<[method: string, pattern: RegExp]> = [
   ['GET', /^\/asks$/],
   ['POST', new RegExp(`^/asks/${SEG}/reply$`)],
   ['POST', new RegExp(`^/asks/${SEG}/dismiss$`)],
+  // The halt switch, read-only. POST /halt and /resume are Rudel's own routes (app.ts), so
+  // that every pull of the ripcord is logged to Wald.
+  ['GET', /^\/halt$/],
 ]
 
 /** Request headers passed to the agent. Cookies and the browser's own auth never are. */
