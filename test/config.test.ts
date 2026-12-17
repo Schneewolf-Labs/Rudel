@@ -63,6 +63,15 @@ describe('parseConfig', () => {
     expect(() => parseConfig({ ...base, agents: { emma: { endpoint: 'ftp://e' } } }, {})).toThrow(
       /http/,
     )
+    expect(() =>
+      parseConfig({ ...base, agents: { emma: { endpoint: 'http://u:p@e:3000' } } }, {}),
+    ).toThrow(/credentials/)
+    expect(() =>
+      parseConfig({ ...base, agents: { emma: { endpoint: 'http://e:3000?x=1' } } }, {}),
+    ).toThrow(/query/)
+    expect(() => parseConfig({ ...base, wald: { url: 'http://wald:8000#frag' } }, {})).toThrow(
+      /query/,
+    )
     expect(() => parseConfig({ ...base, agents: { 'bad slug': {} } }, {})).toThrow(/slug/)
     expect(() => parseConfig({ ...base, wald: 'http://w' }, {})).toThrow(/wald must be a table/)
   })

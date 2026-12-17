@@ -9,6 +9,8 @@ export interface PackAgent {
   protocol: string | null
   owner: string | null
   status: string
+  last_seen_at?: string | null
+  runtime?: { operator: string | null; model: string | null } | null
   source: 'wald' | 'config'
   reachable: boolean
   unreachable_reason: string | null
@@ -16,7 +18,12 @@ export interface PackAgent {
 
 export interface PackEntry extends PackAgent {
   online: boolean
-  info: { name: string | null; model: string | null; features: string[] } | null
+  info: {
+    name: string | null
+    operator: string | null
+    model: string | null
+    features: string[]
+  } | null
   busy: boolean | null
   busy_sessions: string[]
   pending_asks: number | null
@@ -161,7 +168,11 @@ export async function login(password: string): Promise<void> {
 }
 
 export async function logout(): Promise<void> {
-  await fetch('/auth/logout', { method: 'POST', credentials: 'same-origin' })
+  await fetch('/auth/logout', {
+    method: 'POST',
+    headers: { 'x-rudel': '1' },
+    credentials: 'same-origin',
+  })
 }
 
 export async function checkSession(): Promise<boolean> {

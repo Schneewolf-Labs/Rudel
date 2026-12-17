@@ -34,14 +34,67 @@ export interface ProxyTarget {
   path: string
 }
 
+/** Max proxied request body (16 MiB: enough for /chat with up to 4 base64 images). */
+export const MAX_PROXY_BODY_BYTES = 16 * 1024 * 1024
+
+export class BodyTooLargeError extends Error {
+  constructor(readonly limit: number) {
+    super(`request body exceeds ${limit} bytes`)
+    this.name = 'BodyTooLargeError'
+  }
+}
+
+/** Read a request body up to `maxBytes`, aborting early if Content-Length or streamed bytes exceed it. */
+export async function readBodyCapped(
+  req: Request,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const cl = req.headers.get('content-length')
+  if (cl !== null) {
+    const n = Number(cl)
+    if (Number.isFinite(n) && n > maxBytes) throw new BodyTooLargeError(maxBytes)
+  }
+  if (!req.body) return new Uint8Array(0)
+  const reader = req.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel()
+        throw new BodyTooLargeError(maxBytes)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const c of chunks) {
+    out.set(c, offset)
+    offset += c.byteLength
+  }
+  return out
+}
+
 /** Split `/api/agents/<slug>/<rest>` from a raw (not decoded) pathname. */
 export function parseProxyPath(pathname: string): ProxyTarget | null {
   const m = /^\/api\/agents\/([a-z0-9][a-z0-9_-]*)(\/.*)$/i.exec(pathname)
   if (!m) return null
   const path = m[2] as string
   // `..` can't climb out of a route that must match the allowlist exactly, but refuse
-  // encoded dot segments outright rather than reason about how the agent decodes them.
+  // encoded dot segments, encoded slashes/backslashes, and control bytes outright rather than
+  // reason about how an upstream or reverse proxy decodes them.
   if (/(^|\/)(\.|%2e){1,2}(\/|$)/i.test(path)) return null
+  if (/%2f|%5c|\\|%0[0-9a-f]|%1[0-9a-f]/i.test(path)) return null
+  for (let i = 0; i < path.length; i++) {
+    const code = path.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return null
+  }
   return { slug: m[1] as string, path }
 }
 
@@ -92,13 +145,24 @@ async function forward(
     if (v) headers[h] = v
   }
 
+  let body: Uint8Array<ArrayBuffer> | undefined
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    try {
+      body = await readBodyCapped(req, MAX_PROXY_BODY_BYTES)
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) return json(413, { error: 'request body too large' })
+      throw err
+    }
+  }
+
   // Abort upstream when the phone goes away, and, until the agent sends headers, after the
-  // agent's timeout. POST /chat as JSON holds its headers for the whole run, so it gets no
-  // header timeout: the client decides how long to wait.
+  // agent's timeout. POST /chat holds its headers for the whole run (JSON) or while queued (SSE),
+  // so it gets no header timeout and lifts Bun's idle timeout up front.
   const ctrl = new AbortController()
   const onClientAbort = () => ctrl.abort(req.signal.reason)
   req.signal.addEventListener('abort', onClientAbort, { once: true })
   const isChat = req.method === 'POST' && target.path === '/chat'
+  if (isChat) opts.onStream?.()
   let timedOut = false
   const timer = isChat
     ? undefined
@@ -112,13 +176,14 @@ async function forward(
     upstream = await fetch(`${agent.baseUrl}${target.path}${url.search}`, {
       method: req.method,
       headers,
-      body: req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.arrayBuffer(),
+      body,
       signal: ctrl.signal,
       redirect: 'manual',
     })
   } catch (err) {
     clearTimeout(timer)
     req.signal.removeEventListener('abort', onClientAbort)
+    if (req.signal.aborted && !timedOut) return new Response(null, { status: 499 })
     const e = timedOut
       ? describeFetchError(Object.assign(new Error('timeout'), { name: 'TimeoutError' }), agent)
       : describeFetchError(err, agent)
@@ -138,6 +203,7 @@ async function forward(
   // An agent 401 means rudel's token for it is wrong; that's not the phone's session expiring,
   // so don't let the app mistake it for one and bounce the lead to the login screen.
   if (upstream.status === 401) {
+    req.signal.removeEventListener('abort', onClientAbort)
     await upstream.body?.cancel()
     return json(502, { error: `agent '${target.slug}' rejected rudel's token (401)` })
   }

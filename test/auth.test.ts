@@ -52,6 +52,8 @@ describe('session tokens', () => {
     const r = req('/', { headers: { cookie: `a=1; ${COOKIE_NAME}=abc.def; b=2` } })
     expect(readCookie(r, COOKIE_NAME)).toBe('abc.def')
     expect(readCookie(r, 'missing')).toBeNull()
+    const bad = req('/', { headers: { cookie: `${COOKIE_NAME}=%E0%A4%A` } })
+    expect(readCookie(bad, COOKIE_NAME)).toBeNull()
   })
 })
 
@@ -68,6 +70,17 @@ describe('app auth', () => {
       stubServer,
     )
     expect(forged.status).toBe(401)
+    const malformed = await app.fetch(
+      req('/api/agents', { headers: { cookie: `${COOKIE_NAME}=%E0%A4%A` } }),
+      stubServer,
+    )
+    expect(malformed.status).toBe(401)
+    const malformedMe = await app.fetch(
+      req('/auth/me', { headers: { cookie: `${COOKIE_NAME}=%E0%A4%A` } }),
+      stubServer,
+    )
+    expect(malformedMe.status).toBe(200)
+    expect(await malformedMe.json()).toEqual({ authenticated: false })
   })
 
   test('login sets a cookie that opens /api', async () => {
@@ -92,7 +105,23 @@ describe('app auth', () => {
         stubServer,
       )
     for (let i = 0; i < 5; i++) expect((await bad()).status).toBe(401)
-    expect((await bad()).status).toBe(429)
+    const blocked = await bad()
+    expect(blocked.status).toBe(429)
+    expect(Number(blocked.headers.get('retry-after'))).toBeGreaterThan(0)
+  })
+
+  test('auth routing enforces methods, size caps, and logout CSRF header', async () => {
+    const app = createApp(config)
+    expect((await app.fetch(req('/auth/login', { method: 'GET' }), stubServer)).status).toBe(405)
+    expect((await app.fetch(req('/auth/me', { method: 'POST' }), stubServer)).status).toBe(405)
+    expect((await app.fetch(req('/auth/unknown', { method: 'GET' }), stubServer)).status).toBe(404)
+    const oversized = await app.fetch(
+      req('/auth/login', { method: 'POST', body: 'x'.repeat(5000) }),
+      stubServer,
+    )
+    expect(oversized.status).toBe(413)
+    const csrfLogout = await app.fetch(req('/auth/logout', { method: 'POST' }), stubServer)
+    expect(csrfLogout.status).toBe(403)
   })
 
   test('unsafe /api methods need the x-rudel header', async () => {
@@ -107,15 +136,28 @@ describe('app auth', () => {
 
   test('logout clears the cookie', async () => {
     const app = createApp(config)
-    const res = await app.fetch(req('/auth/logout', { method: 'POST' }), stubServer)
+    const res = await app.fetch(
+      req('/auth/logout', { method: 'POST', headers: { 'x-rudel': '1' } }),
+      stubServer,
+    )
+    expect(res.status).toBe(200)
     expect(res.headers.get('set-cookie')).toContain('Max-Age=0')
   })
 
-  test('LoginLimiter forgets after the window', () => {
-    const l = new LoginLimiter(2, 1000)
+  test('LoginLimiter forgets after the window and caps tracked keys', () => {
+    const l = new LoginLimiter(2, 1000, 3)
     l.fail('ip', 0)
     l.fail('ip', 10)
     expect(l.blocked('ip', 20)).toBe(true)
+    expect(l.retryAfterSeconds('ip', 20)).toBe(1)
     expect(l.blocked('ip', 1011)).toBe(false)
+    expect(l.retryAfterSeconds('ip', 1011)).toBe(0)
+    l.fail('a', 2000)
+    l.fail('b', 2000)
+    l.fail('c', 2000)
+    l.fail('d', 2000)
+    // Oldest key evicted once maxKeys (3) is reached.
+    l.fail('a', 2001)
+    expect(l.blocked('a', 2002)).toBe(false)
   })
 })

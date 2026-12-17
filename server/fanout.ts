@@ -44,7 +44,7 @@ export interface AsksResponse {
 const ASKS_PAGE = 500
 const ASKS_MAX_PAGES = 4
 
-async function fetchAsks(target: AgentTarget): Promise<EgirlAsk[]> {
+async function fetchAsks(target: AgentTarget, signal: AbortSignal): Promise<EgirlAsk[]> {
   const all: EgirlAsk[] = []
   let cursor: string | null = null
   for (let page = 0; page < ASKS_MAX_PAGES; page++) {
@@ -52,6 +52,7 @@ async function fetchAsks(target: AgentTarget): Promise<EgirlAsk[]> {
     const body = await getJson<{ asks?: unknown; next_cursor?: unknown }>(
       target,
       `/asks?limit=${ASKS_PAGE}${q}`,
+      signal,
     )
     if (!Array.isArray(body.asks)) throw new UpstreamError('/asks returned no asks list', 502)
     for (const a of body.asks) {
@@ -76,15 +77,6 @@ export function sortAsks(asks: MergedAsk[]): MergedAsk[] {
   })
 }
 
-/** Reject with a 504 UpstreamError if `work` takes longer than `ms`, across all its requests. */
-export function deadline<T>(work: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new UpstreamError(`timed out after ${ms} ms`, 504)), ms)
-  })
-  return Promise.race([work, timeout]).finally(() => clearTimeout(timer))
-}
-
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
@@ -92,7 +84,7 @@ function errorText(err: unknown): string {
 export async function collectAsks(dir: Directory): Promise<AsksResponse> {
   const reachable = dir.targets.filter((t) => t.agent.reachable)
   const results = await Promise.allSettled(
-    reachable.map((t) => deadline(fetchAsks(t), t.timeoutMs)),
+    reachable.map((t) => fetchAsks(t, AbortSignal.timeout(t.timeoutMs))),
   )
   const asks: MergedAsk[] = []
   const errors: AgentError[] = []
@@ -110,6 +102,8 @@ export async function collectAsks(dir: Directory): Promise<AsksResponse> {
 /** What `GET /info` tells us that the pack tile shows. */
 export interface AgentInfoSummary {
   name: string | null
+  /** Hosted operator (`claude`, `codex`, `antigravity`), or null for a local-model agent. */
+  operator: string | null
   model: string | null
   features: string[]
 }
@@ -159,12 +153,27 @@ async function probe(t: AgentTarget): Promise<PackEntry> {
   const features = Array.isArray(api.features)
     ? api.features.filter((f): f is string => typeof f === 'string')
     : []
+  const operator =
+    typeof info.context_managed_by === 'string' && info.context_managed_by
+      ? info.context_managed_by
+      : null
+  const runtime = t.agent.runtime
+  // Hosted backends (claude, codex, antigravity) report egirl's local side-work model in
+  // /info.model; prefer the operator's advertised runtime model from Wald when available.
+  const model = operator
+    ? runtime?.operator === operator && runtime.model
+      ? runtime.model
+      : null
+    : typeof info.model === 'string' && info.model
+      ? info.model
+      : null
   const entry: PackEntry = {
     ...base,
     online: true,
     info: {
       name: typeof info.name === 'string' ? info.name : null,
-      model: typeof info.model === 'string' ? info.model : null,
+      operator,
+      model,
       features,
     },
   }
@@ -174,7 +183,7 @@ async function probe(t: AgentTarget): Promise<PackEntry> {
   const [sessions, asks] = await Promise.allSettled([
     getJson<{ sessions?: SessionRow[] }>(t, '/sessions?limit=500'),
     features.includes('asks')
-      ? deadline(fetchAsks(t), t.timeoutMs)
+      ? fetchAsks(t, AbortSignal.timeout(t.timeoutMs))
       : Promise.resolve([] as EgirlAsk[]),
   ])
   const problems: string[] = []

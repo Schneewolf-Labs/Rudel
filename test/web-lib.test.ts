@@ -61,8 +61,16 @@ describe('applyFrame', () => {
 
   test('run_end content fills in when no tokens streamed; error ends', () => {
     const items: ChatItem[] = []
-    applyFrame(items, f('run_end', { content: 'done', aborted: true, awaiting: true }))
-    expect(items[0]).toMatchObject({ text: 'done', aborted: true, awaiting: true })
+    applyFrame(
+      items,
+      f('run_end', { content: 'done', aborted: true, awaiting: true, turn_limit_reached: true }),
+    )
+    expect(items[0]).toMatchObject({
+      text: 'done',
+      aborted: true,
+      awaiting: true,
+      turnLimitReached: true,
+    })
     applyFrame(items, f('token', 'x'))
     expect(applyFrame(items, f('error', 'boom'))).toBe('end')
     expect(items[1]).toMatchObject({ text: 'x', error: 'boom', live: false })
@@ -76,6 +84,8 @@ describe('applyFrame', () => {
   test('fromHistory', () => {
     const items = fromHistory([
       { role: 'user', content: 'hi' },
+      { role: 'assistant', content: '' },
+      { role: 'assistant', content: '   ' },
       { role: 'assistant', content: 'hello' },
       { role: 'assistant', content: '[{"type":"tool_use"}]' },
       { role: 'tool', content: 'output' },
@@ -126,6 +136,22 @@ describe('renderMarkdown', () => {
   test('snake_case is not italic; placeholders cannot be forged', () => {
     expect(renderMarkdown('my_var_name')).toBe('<p>my_var_name</p>')
     expect(renderMarkdown('\uE0000\uE000 `x`')).toBe('<p>0 <code>x</code></p>')
+  })
+
+  test('inline code and emphasis inside links survive intact; no nested links; deep quotes cap cleanly', async () => {
+    const { renderInline } = await import('../web/src/lib/markdown')
+    expect(renderMarkdown('[`server/app.ts`](https://example.com/a)')).toBe(
+      '<p><a href="https://example.com/a" target="_blank" rel="noopener noreferrer nofollow"><code>server/app.ts</code></a></p>',
+    )
+    expect(renderMarkdown('[**bold** `code`](https://example.com/b)')).toBe(
+      '<p><a href="https://example.com/b" target="_blank" rel="noopener noreferrer nofollow"><strong>bold</strong> <code>code</code></a></p>',
+    )
+    expect(renderMarkdown('[https://a.example](https://b.example)')).toBe(
+      '<p><a href="https://b.example" target="_blank" rel="noopener noreferrer nofollow">https://a.example</a></p>',
+    )
+    expect(renderInline('\uE0000\uE000 `ok`')).toBe('0 <code>ok</code>')
+    const deep = `${'> '.repeat(25)}deep`
+    expect(renderMarkdown(deep)).toContain('deep')
   })
 
   test('escapeHtml', () => {

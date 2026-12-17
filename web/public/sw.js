@@ -29,7 +29,16 @@ self.addEventListener('activate', (event) => {
 })
 
 function isLive(url) {
-  return url.pathname.startsWith('/api/') || url.pathname.startsWith('/auth/')
+  return (
+    url.pathname === '/api' ||
+    url.pathname.startsWith('/api/') ||
+    url.pathname === '/auth' ||
+    url.pathname.startsWith('/auth/')
+  )
+}
+
+function cachePut(event, key, response) {
+  event.waitUntil(caches.open(VERSION).then((c) => c.put(key, response)))
 }
 
 self.addEventListener('fetch', (event) => {
@@ -42,13 +51,10 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res.ok) {
-            const copy = res.clone()
-            caches.open(VERSION).then((c) => c.put('/', copy))
-          }
+          if (res.ok) cachePut(event, '/', res.clone())
           return res
         })
-        .catch(() => caches.match('/')),
+        .catch(() => caches.match('/').then((hit) => hit || new Response('Offline', { status: 503 }))),
     )
     return
   }
@@ -60,10 +66,7 @@ self.addEventListener('fetch', (event) => {
         (hit) =>
           hit ||
           fetch(req).then((res) => {
-            if (res.ok) {
-              const copy = res.clone()
-              caches.open(VERSION).then((c) => c.put(req, copy))
-            }
+            if (res.ok) cachePut(event, req, res.clone())
             return res
           }),
       ),
@@ -76,13 +79,10 @@ self.addEventListener('fetch', (event) => {
     caches.match(req).then((hit) => {
       const net = fetch(req)
         .then((res) => {
-          if (res.ok) {
-            const copy = res.clone()
-            caches.open(VERSION).then((c) => c.put(req, copy))
-          }
+          if (res.ok) cachePut(event, req, res.clone())
           return res
         })
-        .catch(() => hit)
+        .catch(() => hit || new Response('', { status: 504 }))
       return hit || net
     }),
   )

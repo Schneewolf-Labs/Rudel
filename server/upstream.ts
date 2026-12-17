@@ -16,7 +16,11 @@ export function authHeaders(target: AgentTarget): Record<string, string> {
 }
 
 /** GET a JSON route on the agent. Throws UpstreamError on timeout, network error or non-2xx. */
-export async function getJson<T>(target: AgentTarget, path: string): Promise<T> {
+export async function getJson<T>(
+  target: AgentTarget,
+  path: string,
+  signal?: AbortSignal,
+): Promise<T> {
   if (!target.baseUrl) {
     throw new UpstreamError(target.agent.unreachable_reason ?? 'unreachable', 503)
   }
@@ -24,10 +28,15 @@ export async function getJson<T>(target: AgentTarget, path: string): Promise<T> 
   try {
     res = await fetch(`${target.baseUrl}${path}`, {
       headers: { accept: 'application/json', ...authHeaders(target) },
-      signal: AbortSignal.timeout(target.timeoutMs),
+      signal: signal ?? AbortSignal.timeout(target.timeoutMs),
+      redirect: 'manual',
     })
   } catch (err) {
     throw describeFetchError(err, target)
+  }
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel()
+    throw new UpstreamError(`${path} redirected (${res.status})`, 502)
   }
   if (!res.ok) {
     let detail = ''

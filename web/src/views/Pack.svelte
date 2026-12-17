@@ -3,36 +3,74 @@
   import { getJson, type PackEntry } from '../lib/api'
   import { href } from '../lib/router.svelte'
 
+  const POLL_MS = 20_000
+
   let agents = $state<PackEntry[]>([])
   let waldError = $state<string | null>(null)
   let loadError = $state<string | null>(null)
   let loaded = $state(false)
   let timer: ReturnType<typeof setTimeout> | undefined
+  let ctrl: AbortController | null = null
+  let seq = 0
   let stopped = false
 
   async function refresh() {
     clearTimeout(timer)
+    ctrl?.abort()
+    const c = new AbortController()
+    ctrl = c
+    const id = ++seq
     try {
-      const res = await getJson<{ agents: PackEntry[]; wald_error: string | null }>('/api/pack')
+      const res = await getJson<{ agents: PackEntry[]; wald_error: string | null }>(
+        '/api/pack',
+        c.signal,
+      )
+      if (id !== seq || c.signal.aborted) return
       agents = res.agents
       waldError = res.wald_error
       loadError = null
     } catch (err) {
+      if (id !== seq || c.signal.aborted) return
       loadError = (err as Error).message
     } finally {
-      loaded = true
-      if (!stopped) timer = setTimeout(refresh, 20_000)
+      if (id === seq) {
+        ctrl = null
+        loaded = true
+        if (!stopped && document.visibilityState === 'visible') {
+          clearTimeout(timer)
+          timer = setTimeout(refresh, POLL_MS)
+        }
+      }
     }
   }
 
-  onMount(refresh)
+  function onVisibility() {
+    if (document.visibilityState === 'visible') refresh()
+    else {
+      clearTimeout(timer)
+      ctrl?.abort()
+      ctrl = null
+    }
+  }
+
+  onMount(() => {
+    refresh()
+    document.addEventListener('visibilitychange', onVisibility)
+  })
   onDestroy(() => {
     stopped = true
     clearTimeout(timer)
+    ctrl?.abort()
+    document.removeEventListener('visibilitychange', onVisibility)
   })
 
   function truncate(s: string, n = 110): string {
     return s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s
+  }
+
+  function runtimeLabel(a: PackEntry): string | null {
+    if (a.info?.operator && a.info.model) return `${a.info.operator} · ${a.info.model}`
+    return a.info?.operator ?? a.info?.model ?? null
   }
 </script>
 
@@ -49,6 +87,7 @@
   <div class="grid">
     {#each agents as a (a.slug)}
       {@const linkable = a.reachable}
+      {@const runtime = runtimeLabel(a)}
       <svelte:element
         this={linkable ? 'a' : 'div'}
         href={linkable ? href({ name: 'agent', slug: a.slug }) : undefined}
@@ -72,7 +111,7 @@
           {:else if a.busy === false}
             <span class="pill ok">idle</span>
           {/if}
-          {#if a.info?.model}<span class="pill">{a.info.model}</span>{/if}
+          {#if runtime}<span class="pill">{runtime}</span>{/if}
         </div>
         {#if a.error}<p class="small muted err">{a.error}</p>{/if}
       </svelte:element>

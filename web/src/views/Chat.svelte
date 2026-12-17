@@ -1,6 +1,15 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte'
-  import { ApiError, type SessionDetail, getJson, postJson, sessionPath, agentPath, stream } from '../lib/api'
+  import {
+    ApiError,
+    type PackAgent,
+    type SessionDetail,
+    getJson,
+    postJson,
+    sessionPath,
+    agentPath,
+    stream,
+  } from '../lib/api'
   import { applyFrame, type ChatItem, closeLive, fromHistory } from '../lib/chat'
   import { href } from '../lib/router.svelte'
   import type { Frame } from '../lib/sse'
@@ -9,20 +18,42 @@
 
   let { slug, sessionId }: { slug: string; sessionId: string } = $props()
 
+  let agentName = $state<string | null>(null)
   let items = $state<ChatItem[]>([])
   let draft = $state('')
   let running = $state(false)
+  let stopping = $state(false)
   let error = $state<string | null>(null)
   let loaded = $state(false)
   let ctrl: AbortController | null = null
+  let historyCtrl: AbortController | null = null
+  let metaCtrl: AbortController | null = null
   let destroyed = false
 
-  async function loadHistory(): Promise<boolean> {
+  async function loadAgentName() {
+    metaCtrl?.abort()
+    const c = new AbortController()
+    metaCtrl = c
     try {
-      const s = await getJson<SessionDetail>(sessionPath(slug, sessionId))
+      const dir = await getJson<{ agents: PackAgent[] }>('/api/agents', c.signal)
+      if (destroyed || c.signal.aborted) return
+      agentName = dir.agents.find((a) => a.slug === slug)?.name ?? null
+    } catch {
+      // Slug is an adequate fallback title.
+    }
+  }
+
+  async function loadHistory(): Promise<boolean> {
+    historyCtrl?.abort()
+    const c = new AbortController()
+    historyCtrl = c
+    try {
+      const s = await getJson<SessionDetail>(sessionPath(slug, sessionId), c.signal)
+      if (destroyed || c.signal.aborted) return false
       items = fromHistory(s.messages ?? [])
       return s.busy === true
     } catch (err) {
+      if (destroyed || c.signal.aborted) return false
       // A new session id is 404 until its first message.
       if (err instanceof ApiError && err.status === 404) {
         items = []
@@ -31,14 +62,17 @@
       error = (err as Error).message
       return false
     } finally {
-      loaded = true
-      scrollDown(true)
+      if (historyCtrl === c && !destroyed) {
+        historyCtrl = null
+        loaded = true
+        scrollDown(true)
+      }
     }
   }
 
   function onFrame(f: Frame) {
     const r = applyFrame(items, f)
-    if (r === 'gap') void loadHistory()
+    if (r === 'gap' && !destroyed) void loadHistory()
     scrollDown()
   }
 
@@ -47,6 +81,7 @@
     const c = new AbortController()
     ctrl = c
     running = true
+    stopping = false
     error = null
     try {
       await open(c.signal)
@@ -62,6 +97,7 @@
       if (ctrl === c) {
         ctrl = null
         running = false
+        stopping = false
       }
     }
   }
@@ -89,10 +125,13 @@
   }
 
   async function interrupt() {
+    if (stopping) return
+    stopping = true
     try {
       await postJson(sessionPath(slug, sessionId, '/interrupt'), { action: 'abort' })
     } catch (err) {
       error = (err as Error).message
+      stopping = false
     }
   }
 
@@ -112,6 +151,7 @@
   }
 
   onMount(async () => {
+    void loadAgentName()
     const busy = await loadHistory()
     if (busy && !destroyed) watch()
   })
@@ -119,6 +159,8 @@
   onDestroy(() => {
     destroyed = true
     ctrl?.abort()
+    historyCtrl?.abort()
+    metaCtrl?.abort()
   })
 </script>
 
@@ -126,10 +168,14 @@
   <div class="row top">
     <a href={href({ name: 'agent', slug })} class="back" aria-label="Back to sessions">‹</a>
     <div class="grow">
-      <div class="title">{slug}</div>
+      <div class="title">{agentName ?? slug}</div>
       <div class="muted small sid">{sessionId}</div>
     </div>
-    {#if running}<button class="danger" onclick={interrupt}>Stop</button>{/if}
+    {#if running}
+      <button class="danger" disabled={stopping} onclick={interrupt}>
+        {stopping ? 'Stopping…' : 'Stop'}
+      </button>
+    {/if}
   </div>
 
   {#if !loaded}<p class="muted">Loading…</p>{/if}
@@ -168,6 +214,7 @@
           {#if item.text}<Markdown text={item.text} />{:else if item.live}<span class="cursor">▍</span>{/if}
           {#if item.aborted}<div class="small muted">Stopped.</div>{/if}
           {#if item.awaiting}<div class="small muted">Waiting on a decision.</div>{/if}
+          {#if item.turnLimitReached}<div class="small muted">Reached turn limit.</div>{/if}
           {#if item.error}<div class="small error-text">{item.error}</div>{/if}
         </div>
       {/if}

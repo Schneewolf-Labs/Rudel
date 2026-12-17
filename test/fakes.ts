@@ -5,12 +5,16 @@ import { parseConfig, type RudelConfig } from '../server/config'
 export interface FakeEgirlOptions {
   name: string
   token?: string
+  model?: string
+  contextManagedBy?: string | null
   asks?: unknown[]
   /** Paginate /asks in pages of this size, to test cursor following. */
   asksPageSize?: number
   sessions?: unknown[]
   /** Milliseconds to wait before answering any request (to trigger timeouts). */
   delayMs?: number
+  /** Return a 302 redirect to this Location on every request. */
+  redirectTo?: string
   features?: string[]
 }
 
@@ -39,6 +43,9 @@ export function fakeEgirl(opts: FakeEgirlOptions): FakeEgirl {
         body,
       })
       if (opts.delayMs) await sleep(opts.delayMs)
+      if (opts.redirectTo) {
+        return new Response(null, { status: 302, headers: { location: opts.redirectTo } })
+      }
       if (opts.token && req.headers.get('authorization') !== `Bearer ${opts.token}`) {
         return Response.json({ error: 'unauthorized' }, { status: 401 })
       }
@@ -47,7 +54,8 @@ export function fakeEgirl(opts: FakeEgirlOptions): FakeEgirl {
         return Response.json({
           name: opts.name,
           api: { version: 1, features: opts.features ?? ['chat.stream', 'sessions', 'asks'] },
-          model: 'fake-27b',
+          model: opts.model ?? 'fake-27b',
+          context_managed_by: opts.contextManagedBy ?? null,
         })
       }
       if (p === '/asks') {
@@ -118,7 +126,7 @@ export interface FakeWald {
 
 export function fakeWald(
   agents: unknown[],
-  opts: { token?: string; status?: number } = {},
+  opts: { token?: string; status?: number; redirectTo?: string } = {},
 ): FakeWald {
   const auths: Array<string | null> = []
   const server = Bun.serve({
@@ -127,6 +135,9 @@ export function fakeWald(
     fetch(req) {
       const url = new URL(req.url)
       auths.push(req.headers.get('authorization'))
+      if (opts.redirectTo) {
+        return new Response(null, { status: 302, headers: { location: opts.redirectTo } })
+      }
       if (opts.status) return Response.json({ detail: 'boom' }, { status: opts.status })
       if (opts.token && req.headers.get('authorization') !== `Bearer ${opts.token}`) {
         return Response.json({ detail: 'authentication required' }, { status: 401 })

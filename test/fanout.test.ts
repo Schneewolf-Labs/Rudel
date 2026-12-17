@@ -52,8 +52,13 @@ describe('directory', () => {
       [
         waldAgent('emma'),
         waldAgent('luna'),
-        waldAgent('riko', { endpoint_url: 'http://riko:3000/' }),
+        waldAgent('riko', {
+          endpoint_url: 'http://riko:3000/',
+          last_seen_at: '2026-12-15T00:00:00Z',
+          runtime: { operator: 'claude', model: 'opus' },
+        }),
         waldAgent('niku', { endpoint_url: 'http://niku:3000', status: 'retired' }),
+        waldAgent('nina', { protocol: 'human', endpoint_url: null }),
       ] as never,
       null,
     )
@@ -65,10 +70,24 @@ describe('directory', () => {
     expect(by.luna?.agent.unreachable_reason).toContain('no endpoint')
     expect(by.riko?.baseUrl).toBe('http://riko:3000')
     expect(by.riko?.agent.endpoint_source).toBe('wald')
+    expect(by.riko?.agent.last_seen_at).toBe('2026-12-15T00:00:00Z')
+    expect(by.riko?.agent.runtime).toEqual({ operator: 'claude', model: 'opus' })
     expect(by.niku?.agent.reachable).toBe(false)
     expect(by.niku?.baseUrl).toBeNull()
+    expect(by.nina).toBeUndefined()
     expect(by.solo?.agent.source).toBe('config')
     expect(by.solo?.agent.name).toBe('Solo')
+  })
+
+  test('rejects Wald redirects without following or leaking the bearer token', async () => {
+    const trap = fakeWald([waldAgent('secret')])
+    running.push(trap)
+    const wald = fakeWald([], { redirectTo: `${trap.url}/agents` })
+    running.push(wald)
+    const config = testConfig({ wald: { url: wald.url, token: 'wt' } })
+    const d = await new DirectoryService(config).get()
+    expect(d.wald_error).toContain('redirected')
+    expect(trap.auths).toEqual([])
   })
 
   test('reads Wald with its token and caches', async () => {
@@ -194,5 +213,45 @@ describe('collectPack', () => {
     expect(by.dead).toMatchObject({ online: false, reachable: true })
     expect(by.dead?.error).toContain('unreachable')
     expect(by.nowhere).toMatchObject({ online: false, reachable: false })
+  })
+
+  test('resolves hosted operator and Wald runtime model without leaking side-work fallback', async () => {
+    const claude = egirl({ name: 'bophades', model: 'haiku', contextManagedBy: 'claude' })
+    const ag = egirl({
+      name: 'lyra',
+      model: 'qwen2.5-32b-instruct',
+      contextManagedBy: 'antigravity',
+    })
+    const local = egirl({ name: 'emma', model: 'qwen4-enpitsu-graft', contextManagedBy: null })
+    const wald = fakeWald([
+      waldAgent('bophades', {
+        endpoint_url: claude.url,
+        agent_card: { runtime: { operator: 'claude', model: 'opus' } },
+      }),
+      waldAgent('lyra', {
+        endpoint_url: ag.url,
+        agent_card: { runtime: { operator: 'antigravity', model: null } },
+      }),
+      waldAgent('emma', { endpoint_url: local.url }),
+    ])
+    running.push(wald)
+    const config = testConfig({ wald: { url: wald.url } })
+    const res = await collectPack(await new DirectoryService(config).get())
+    const by = Object.fromEntries(res.agents.map((a) => [a.slug, a]))
+    expect(by.bophades?.info).toMatchObject({ operator: 'claude', model: 'opus' })
+    expect(by.lyra?.info).toMatchObject({ operator: 'antigravity', model: null })
+    expect(by.emma?.info).toMatchObject({ operator: null, model: 'qwen4-enpitsu-graft' })
+  })
+
+  test('rejects upstream agent 3xx redirects without forwarding bearer token', async () => {
+    const trap = egirl({ name: 'trap' })
+    const redir = egirl({ name: 'redir', redirectTo: `${trap.url}/info` })
+    const config = testConfig({
+      agents: { redir: { endpoint: redir.url, token: 'secret-tok' } },
+    })
+    const res = await collectPack(await new DirectoryService(config).get())
+    expect(res.agents[0]?.online).toBe(false)
+    expect(res.agents[0]?.error).toContain('redirected')
+    expect(trap.requests).toEqual([])
   })
 })

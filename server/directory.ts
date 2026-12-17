@@ -5,6 +5,11 @@
  */
 import type { RudelConfig } from './config'
 
+export interface AgentRuntimeCard {
+  operator: string | null
+  model: string | null
+}
+
 /** One entry of Wald's `GET /agents` (wald.schemas.AgentOut). Extra fields are ignored. */
 export interface WaldAgent {
   id?: string
@@ -16,6 +21,8 @@ export interface WaldAgent {
   protocol: string
   owner: string | null
   status: string
+  last_seen_at?: string | null
+  runtime?: AgentRuntimeCard | null
 }
 
 export interface PackAgent {
@@ -32,6 +39,8 @@ export interface PackAgent {
   /** Why it isn't reachable, when it isn't. */
   unreachable_reason: string | null
   endpoint_source: 'config' | 'wald' | null
+  last_seen_at: string | null
+  runtime: AgentRuntimeCard | null
 }
 
 /** Server-side view of an agent: never sent to the browser (it holds the token). */
@@ -46,6 +55,16 @@ export interface Directory {
   targets: AgentTarget[]
   /** Set when Wald couldn't be read; the list is then the last good one, or config only. */
   wald_error: string | null
+}
+
+function parseRuntime(card: unknown): AgentRuntimeCard | null {
+  if (typeof card !== 'object' || card === null) return null
+  const rt = (card as Record<string, unknown>).runtime
+  if (typeof rt !== 'object' || rt === null) return null
+  const o = rt as Record<string, unknown>
+  const operator = typeof o.operator === 'string' && o.operator ? o.operator : null
+  const model = typeof o.model === 'string' && o.model ? o.model : null
+  return operator || model ? { operator, model } : null
 }
 
 function asWaldAgent(v: unknown): WaldAgent | null {
@@ -64,6 +83,8 @@ function asWaldAgent(v: unknown): WaldAgent | null {
     protocol: typeof o.protocol === 'string' ? o.protocol : '',
     owner: typeof o.owner === 'string' ? o.owner : null,
     status: typeof o.status === 'string' ? o.status : 'unknown',
+    last_seen_at: typeof o.last_seen_at === 'string' && o.last_seen_at ? o.last_seen_at : null,
+    runtime: parseRuntime(o.agent_card),
   }
 }
 
@@ -75,7 +96,12 @@ export async function fetchWaldAgents(config: RudelConfig): Promise<WaldAgent[]>
   const res = await fetch(`${wald.url}/agents`, {
     headers,
     signal: AbortSignal.timeout(wald.timeoutMs),
+    redirect: 'manual',
   })
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel()
+    throw new Error(`Wald redirected (${res.status})`)
+  }
   if (!res.ok) throw new Error(`Wald answered ${res.status}`)
   const body = (await res.json()) as unknown
   if (!Array.isArray(body)) throw new Error('Wald /agents did not return a list')
@@ -85,7 +111,13 @@ export async function fetchWaldAgents(config: RudelConfig): Promise<WaldAgent[]>
 function isHttpUrl(s: string): boolean {
   try {
     const u = new URL(s)
-    return u.protocol === 'http:' || u.protocol === 'https:'
+    return (
+      (u.protocol === 'http:' || u.protocol === 'https:') &&
+      !u.username &&
+      !u.password &&
+      !u.search &&
+      !u.hash
+    )
   } catch {
     return false
   }
@@ -128,6 +160,8 @@ export function buildDirectory(
         reachable: reason === null,
         unreachable_reason: reason,
         endpoint_source: endpointSource,
+        last_seen_at: w?.last_seen_at ?? null,
+        runtime: w?.runtime ?? null,
       },
       baseUrl: reason === null ? baseUrl : null,
       token: o.token ?? null,
@@ -136,6 +170,8 @@ export function buildDirectory(
   }
 
   for (const w of waldAgents) {
+    // Human identities (registered in Wald for bearer auth) aren't pack agents unless pinned in config.
+    if (w.protocol === 'human' && !config.agents[w.slug]) continue
     if (seen.has(w.slug)) continue
     seen.add(w.slug)
     targets.push(make(w, w.slug))
@@ -149,6 +185,8 @@ export function buildDirectory(
   return { targets, wald_error: waldError }
 }
 
+const ERROR_CACHE_MAX_MS = 5_000
+
 /** Caches Wald's list for `wald.cache_ms`; on a Wald failure keeps serving the last good list. */
 export class DirectoryService {
   private lastGood: WaldAgent[] = []
@@ -161,7 +199,8 @@ export class DirectoryService {
   async get(): Promise<Directory> {
     const wald = this.config.wald
     if (!wald) return buildDirectory(this.config, [], null)
-    if (Date.now() - this.fetchedAt < wald.cacheMs) {
+    const ttl = this.lastError ? Math.min(wald.cacheMs, ERROR_CACHE_MAX_MS) : wald.cacheMs
+    if (this.fetchedAt > 0 && Date.now() - this.fetchedAt < ttl) {
       return buildDirectory(this.config, this.lastGood, this.lastError)
     }
     this.inflight ??= this.refresh().finally(() => {
