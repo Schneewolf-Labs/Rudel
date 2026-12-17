@@ -44,6 +44,12 @@ export interface RudelConfig {
     timeoutMs: number
     cacheMs: number
   } | null
+  /** Who drives Rudel, for records Rudel writes to Wald ("Fleet halted by Nina"). */
+  lead: {
+    name: string
+    /** Wald slug recorded as `decided_by`; Wald records the token's identity as `recorded_by`. */
+    waldSlug: string | null
+  }
   /** Per-agent timeout for fan-out calls (asks, pack overview) and proxied non-chat requests. */
   agentTimeoutMs: number
   agents: Record<string, AgentOverride>
@@ -164,6 +170,11 @@ export function parseConfig(raw: unknown, env: Env = process.env, baseDir = proc
     }
   }
 
+  const leadRaw = table(raw, 'lead', '')
+  const leadName = str(leadRaw.name, 'lead.name')?.trim() || 'the lead'
+  const leadSlug = str(leadRaw.wald_slug, 'lead.wald_slug')?.trim() || null
+  if (leadSlug && !SLUG_RE.test(leadSlug)) throw new ConfigError('lead.wald_slug: not a valid slug')
+
   const agentsRaw = table(raw, 'agents', '')
   const agents: Record<string, AgentOverride> = {}
   for (const [slug, v] of Object.entries(agentsRaw)) {
@@ -200,6 +211,7 @@ export function parseConfig(raw: unknown, env: Env = process.env, baseDir = proc
       secureCookie: bool(auth.secure_cookie, 'auth.secure_cookie') ?? tls !== null,
     },
     wald,
+    lead: { name: leadName, waldSlug: leadSlug },
     agentTimeoutMs: num(raw.agent_timeout_ms, 'agent_timeout_ms', 100, 60_000) ?? 4000,
     agents,
   }

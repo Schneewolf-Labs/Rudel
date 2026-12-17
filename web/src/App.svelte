@@ -5,8 +5,10 @@
   import AgentView from './views/Agent.svelte'
   import Chat from './views/Chat.svelte'
   import Decisions from './views/Decisions.svelte'
+  import Lab from './views/Lab.svelte'
   import Login from './views/Login.svelte'
   import Pack from './views/Pack.svelte'
+  import WaldPage from './views/WaldPage.svelte'
 
   let authed = $state<boolean | null>(null)
 
@@ -27,7 +29,12 @@
     authed = false
   }
 
-  const tab = $derived(router.route.name === 'decisions' ? 'decisions' : 'pack')
+  const tab = $derived.by(() => {
+    const n = router.route.name
+    if (n === 'decisions') return 'decisions'
+    if (n === 'lab' || n === 'wiki' || n === 'resource') return 'lab'
+    return 'pack'
+  })
 </script>
 
 {#if authed === null}
@@ -57,12 +64,19 @@
         {#key `${router.route.slug}/${router.route.session}`}
           <Chat slug={router.route.slug} sessionId={router.route.session} />
         {/key}
+      {:else if router.route.name === 'lab'}
+        <Lab tab={router.route.tab} arg={router.route.arg ?? null} />
+      {:else if router.route.name === 'wiki' || router.route.name === 'resource'}
+        {#key `${router.route.name}/${router.route.slug}`}
+          <WaldPage kind={router.route.name} slug={router.route.slug} />
+        {/key}
       {/if}
     </main>
 
     <nav>
       <a href={href({ name: 'decisions' })} class:active={tab === 'decisions'}>Decisions</a>
       <a href={href({ name: 'pack' })} class:active={tab === 'pack'}>Pack</a>
+      <a href={href({ name: 'lab', tab: 'work' })} class:active={tab === 'lab'}>Lab</a>
     </nav>
   </div>
 {/if}

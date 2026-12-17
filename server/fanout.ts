@@ -77,25 +77,47 @@ export function sortAsks(asks: MergedAsk[]): MergedAsk[] {
   })
 }
 
-function errorText(err: unknown): string {
+export function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
+}
+
+export type FanOutResult<T> =
+  | { target: AgentTarget; ok: true; value: T }
+  | { target: AgentTarget; ok: false; error: unknown }
+
+/**
+ * Run `fn` against every target at once. Each call gets its own deadline (the agent's
+ * `timeoutMs`) as `signal`, and a failure is that agent's entry, never the whole result.
+ * Results come back in `targets` order.
+ */
+export async function fanOut<T>(
+  targets: AgentTarget[],
+  fn: (t: AgentTarget, signal: AbortSignal) => Promise<T>,
+): Promise<FanOutResult<T>[]> {
+  const settled = await Promise.allSettled(
+    targets.map((t) => fn(t, AbortSignal.timeout(t.timeoutMs))),
+  )
+  return settled.map((r, i) => {
+    const target = targets[i] as AgentTarget
+    return r.status === 'fulfilled'
+      ? { target, ok: true, value: r.value }
+      : { target, ok: false, error: r.reason }
+  })
 }
 
 export async function collectAsks(dir: Directory): Promise<AsksResponse> {
   const reachable = dir.targets.filter((t) => t.agent.reachable)
-  const results = await Promise.allSettled(
-    reachable.map((t) => fetchAsks(t, AbortSignal.timeout(t.timeoutMs))),
-  )
+  const results = await fanOut(reachable, fetchAsks)
   const asks: MergedAsk[] = []
   const errors: AgentError[] = []
-  results.forEach((r, i) => {
-    const t = reachable[i] as AgentTarget
-    if (r.status === 'fulfilled') {
+  for (const r of results) {
+    const t = r.target
+    if (r.ok) {
       for (const a of r.value) asks.push({ ...a, agent: t.agent.slug, agent_name: t.agent.name })
     } else {
-      errors.push({ agent: t.agent.slug, agent_name: t.agent.name, error: errorText(r.reason) })
+      errors.push({ agent: t.agent.slug, agent_name: t.agent.name, error: errorText(r.error) })
     }
-  })
+  }
   return { asks: sortAsks(asks), errors, wald_error: dir.wald_error, fetched_at: Date.now() }
 }
 
@@ -108,6 +130,37 @@ export interface AgentInfoSummary {
   features: string[]
 }
 
+/** egirl's halt switch (`GET /halt`, egirl #354). */
+export interface HaltState {
+  halted: boolean
+  /** When the switch last changed (epoch ms); null if it never has. */
+  at: number | null
+  /** Who changed it: `api`, `cli`, `discord:<id>`, ... */
+  by: string | null
+  reason: string | null
+  source: string | null
+}
+
+export function parseHaltState(v: unknown): HaltState {
+  if (typeof v !== 'object' || v === null || typeof (v as HaltState).halted !== 'boolean') {
+    throw new UpstreamError('/halt returned no halt state', 502)
+  }
+  const o = v as Record<string, unknown>
+  const s = (x: unknown) => (typeof x === 'string' && x ? x : null)
+  return {
+    halted: o.halted as boolean,
+    at: typeof o.at === 'number' ? o.at : null,
+    by: s(o.by),
+    reason: s(o.reason),
+    source: s(o.source),
+  }
+}
+
+/** GET /halt on one agent. A 404 (an egirl from before the ripcord) throws like any error. */
+export async function fetchHalt(t: AgentTarget, signal?: AbortSignal): Promise<HaltState> {
+  return parseHaltState(await getJson<unknown>(t, '/halt', signal))
+}
+
 export interface PackEntry extends PackAgent {
   /** True when /info answered just now. */
   online: boolean
@@ -116,6 +169,10 @@ export interface PackEntry extends PackAgent {
   busy: boolean | null
   busy_sessions: string[]
   pending_asks: number | null
+  /** The halt switch, or null when unknown (offline, or an egirl without it). */
+  halt: HaltState | null
+  /** False when the agent answered 404 to GET /halt: its egirl predates the ripcord. */
+  halt_supported: boolean | null
   error: string | null
 }
 
@@ -138,6 +195,8 @@ async function probe(t: AgentTarget): Promise<PackEntry> {
     busy: null,
     busy_sessions: [],
     pending_asks: null,
+    halt: null,
+    halt_supported: null,
     error: t.agent.reachable ? null : t.agent.unreachable_reason,
   }
   if (!t.agent.reachable) return base
@@ -180,11 +239,14 @@ async function probe(t: AgentTarget): Promise<PackEntry> {
 
   // egirl's /info has no busy flag; a run shows as `busy` on its session. Sessions with no
   // last_active_at (a task's first run) sort last, so ask for a full page.
-  const [sessions, asks] = await Promise.allSettled([
+  // egirl doesn't list the ripcord in api.features, so ask for /halt and read a 404 as
+  // "this build doesn't have it".
+  const [sessions, asks, halt] = await Promise.allSettled([
     getJson<{ sessions?: SessionRow[] }>(t, '/sessions?limit=500'),
     features.includes('asks')
       ? fetchAsks(t, AbortSignal.timeout(t.timeoutMs))
       : Promise.resolve([] as EgirlAsk[]),
+    fetchHalt(t),
   ])
   const problems: string[] = []
   if (sessions.status === 'fulfilled' && Array.isArray(sessions.value.sessions)) {
@@ -197,6 +259,14 @@ async function probe(t: AgentTarget): Promise<PackEntry> {
   }
   if (asks.status === 'fulfilled') entry.pending_asks = asks.value.length
   else problems.push(`asks: ${errorText(asks.reason)}`)
+  if (halt.status === 'fulfilled') {
+    entry.halt = halt.value
+    entry.halt_supported = true
+  } else if (halt.reason instanceof UpstreamError && halt.reason.status === 404) {
+    entry.halt_supported = false
+  } else {
+    problems.push(`halt: ${errorText(halt.reason)}`)
+  }
   entry.error = problems.length ? problems.join('; ') : null
   return entry
 }

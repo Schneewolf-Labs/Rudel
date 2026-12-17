@@ -17,6 +17,15 @@ describe('parseConfig', () => {
     expect(c.agentTimeoutMs).toBe(4000)
     expect(c.wald).toBeNull()
     expect(c.agents.emma?.endpoint).toBe('http://e:3000')
+    expect(c.lead).toEqual({ name: 'the lead', waldSlug: null })
+  })
+
+  test('[lead] names who pulls the ripcord in Wald', () => {
+    const c = parseConfig({ ...base, lead: { name: 'Nina', wald_slug: 'nina' } }, {})
+    expect(c.lead).toEqual({ name: 'Nina', waldSlug: 'nina' })
+    expect(() => parseConfig({ ...base, lead: { wald_slug: 'no spaces' } }, {})).toThrow(
+      ConfigError,
+    )
   })
 
   test('requires a password of 8+ characters', () => {

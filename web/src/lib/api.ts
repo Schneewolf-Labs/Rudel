@@ -27,7 +27,200 @@ export interface PackEntry extends PackAgent {
   busy: boolean | null
   busy_sessions: string[]
   pending_asks: number | null
+  /** egirl's halt switch; null when unknown. */
+  halt: HaltState | null
+  /** False: the agent's egirl predates the ripcord (GET /halt was a 404). */
+  halt_supported: boolean | null
+  /** The agent's in-progress / blocked items on Wald's work board. */
+  work?: WorkItem[]
   error: string | null
+}
+
+export interface PackResponse {
+  agents: PackEntry[]
+  wald_error: string | null
+  work_error?: string | null
+}
+
+export interface HaltState {
+  halted: boolean
+  at: number | null
+  by: string | null
+  reason: string | null
+  source: string | null
+}
+
+export type HaltAction = 'halt' | 'resume'
+
+export type HaltOutcome =
+  | 'halted'
+  | 'already_halted'
+  | 'resumed'
+  | 'not_halted'
+  | 'not_supported'
+  | 'unreachable'
+  | 'error'
+
+export interface HaltResult {
+  agent: string
+  agent_name: string
+  outcome: HaltOutcome
+  state: HaltState | null
+  error: string | null
+}
+
+export interface HaltResponse {
+  action: HaltAction
+  scope: 'fleet' | 'agent'
+  reason: string | null
+  results: HaltResult[]
+  at: number
+  logged: boolean
+  decision_id: string | null
+  log_error: string | null
+}
+
+/** What the fleet routes want in `confirm` (server/halt.ts FLEET_CONFIRM). */
+export const FLEET_CONFIRM: Record<HaltAction, string> = {
+  halt: 'halt-all',
+  resume: 'resume-all',
+}
+
+export const OUTCOME_LABEL: Record<HaltOutcome, string> = {
+  halted: 'halted',
+  already_halted: 'already halted',
+  resumed: 'resumed',
+  not_halted: 'was running',
+  not_supported: 'not supported: needs an egirl update',
+  unreachable: 'unreachable',
+  error: 'error',
+}
+
+/** Pill tone per outcome: did the switch end up where it was asked to go? */
+export function outcomeTone(o: HaltOutcome): 'ok' | 'warn' | 'bad' {
+  if (o === 'halted' || o === 'already_halted' || o === 'resumed' || o === 'not_halted') return 'ok'
+  if (o === 'not_supported') return 'warn'
+  return 'bad'
+}
+
+export function fleetHalt(action: HaltAction, reason: string): Promise<HaltResponse> {
+  return postJson<HaltResponse>(`/api/fleet/${action}`, {
+    reason: reason.trim() || undefined,
+    confirm: FLEET_CONFIRM[action],
+  })
+}
+
+export function agentHalt(slug: string, action: HaltAction, reason: string): Promise<HaltResponse> {
+  return postJson<HaltResponse>(agentPath(slug, `/${action}`), {
+    reason: reason.trim() || undefined,
+  })
+}
+
+// --- Lab (Wald, via the rudel server) ---
+
+export interface WorkItem {
+  slug: string
+  title: string
+  owner: string | null
+  owner_name: string | null
+  status: string
+  project: string | null
+  summary: string
+  blocked_on: string | null
+  url: string | null
+  updated_at: string | null
+}
+
+export type BoardStatus = 'in_progress' | 'blocked' | 'review' | 'backlog'
+
+export interface WorkBoard {
+  groups: Record<BoardStatus, WorkItem[]>
+  other: WorkItem[]
+  backlog_supported: boolean
+  backlog_error: string | null
+}
+
+export interface DecisionRef {
+  id: string
+  title: string
+}
+
+export interface Decision {
+  id: string
+  title: string
+  decision: string
+  decided_by: string
+  recorded_by: string
+  tags: string[]
+  context_url: string | null
+  supersedes: DecisionRef | null
+  superseded_by: DecisionRef | null
+  created_at: string | null
+}
+
+export interface DecisionLog {
+  decisions: Decision[]
+  tags: string[]
+  window: number
+}
+
+export type HitTarget =
+  | { kind: 'wiki'; slug: string }
+  | { kind: 'resource'; slug: string }
+  | { kind: 'agent'; slug: string }
+  | { kind: 'decision'; id: string }
+
+export interface SearchHit {
+  source_type: string
+  source_id: string
+  title: string
+  snippet: string
+  score: number
+  target: HitTarget | null
+}
+
+export interface SearchResponse {
+  query: string
+  hits: SearchHit[]
+  link_error: string | null
+}
+
+export interface WikiPage {
+  slug: string
+  title: string
+  space: string
+  content: string
+  tags: string[]
+  version: number | null
+  updated_at: string | null
+}
+
+export interface ResourceView {
+  slug: string
+  name: string
+  kind: string
+  description: string
+  docs_url: string | null
+  owner: string | null
+  tags: string[]
+  status: string
+  updated_at: string | null
+}
+
+/** Case-insensitive match of every whitespace-separated term against a decision's text. */
+export function matchesDecision(d: Decision, query: string, tag: string | null): boolean {
+  if (tag && !d.tags.includes(tag)) return false
+  const terms = query.toLowerCase().split(/\s+/).filter(Boolean)
+  if (!terms.length) return true
+  const hay = [d.title, d.decision, d.decided_by, d.recorded_by, ...d.tags].join('\n').toLowerCase()
+  return terms.every((t) => hay.includes(t))
+}
+
+/** Wald's ISO timestamps as epoch ms, for timeAgo. */
+export function isoMs(iso: string | null | undefined): number | null {
+  if (!iso) return null
+  const t = Date.parse(iso)
+  return Number.isNaN(t) ? null : t
 }
 
 export interface Ask {
@@ -197,4 +390,13 @@ export function timeAgo(ms: number | null | undefined, now = Date.now()): string
   const h = Math.round(m / 60)
   if (h < 48) return `${h}h ago`
   return `${Math.round(h / 24)}d ago`
+}
+
+/** Drop a page's leading `# Title` when it repeats the title shown above it. */
+export function dropTitle(content: string, title: string): string {
+  const m = /^\s*#\s+(.+?)\s*#*\s*(\r?\n|$)/.exec(content)
+  if (m && (m[1] as string).trim().toLowerCase() === title.trim().toLowerCase()) {
+    return content.slice(m[0].length)
+  }
+  return content
 }

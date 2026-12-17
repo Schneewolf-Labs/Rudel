@@ -169,3 +169,52 @@ describe('askPath', () => {
     expect(askPath('emma', 'a/b?c', 'dismiss')).toBe('/api/agents/emma/asks/a%2Fb%3Fc/dismiss')
   })
 })
+
+describe('lab and ripcord helpers', () => {
+  test('matchesDecision: tag filter and every-term search', async () => {
+    const { matchesDecision } = await import('../web/src/lib/api')
+    const d = {
+      id: 'd',
+      title: 'Fleet halted by Nina',
+      decision: 'Reason: runaway spend',
+      decided_by: 'nina',
+      recorded_by: 'rudel',
+      tags: ['rudel', 'halt'],
+      context_url: null,
+      supersedes: null,
+      superseded_by: null,
+      created_at: null,
+    }
+    expect(matchesDecision(d, '', null)).toBe(true)
+    expect(matchesDecision(d, 'RUNAWAY fleet', null)).toBe(true)
+    expect(matchesDecision(d, 'runaway postgres', null)).toBe(false)
+    expect(matchesDecision(d, '', 'halt')).toBe(true)
+    expect(matchesDecision(d, '', 'infra')).toBe(false)
+  })
+
+  test('outcomeTone: did the switch land where asked', async () => {
+    const { outcomeTone } = await import('../web/src/lib/api')
+    expect(outcomeTone('halted')).toBe('ok')
+    expect(outcomeTone('already_halted')).toBe('ok')
+    expect(outcomeTone('not_supported')).toBe('warn')
+    expect(outcomeTone('unreachable')).toBe('bad')
+    expect(outcomeTone('error')).toBe('bad')
+  })
+
+  test('dropTitle drops only a repeated leading heading', async () => {
+    const { dropTitle } = await import('../web/src/lib/api')
+    expect(dropTitle('# Runbook\n\nbody', 'Runbook')).toBe('body')
+    expect(dropTitle('# Other\n\nbody', 'Runbook')).toBe('# Other\n\nbody')
+    expect(dropTitle('body', 'Runbook')).toBe('body')
+  })
+
+  test('a hostile wiki page renders as text through the safe renderer', () => {
+    const html = renderMarkdown(
+      '# Page\n\n<script>alert(1)</script>\n\n[x](javascript:alert(1)) <img src=x onerror=alert(1)>',
+    )
+    expect(html).not.toContain('<script')
+    expect(html).not.toContain('<img')
+    expect(html).not.toContain('href="javascript:')
+    expect(html).toContain('&lt;script&gt;')
+  })
+})

@@ -28,7 +28,17 @@ password = "env:RUDEL_PASSWORD"
 session_ttl_hours = 720
 # secure_cookie = true   # defaults to true when [server.tls] is set
 
-# The agent directory. Rudel reads GET /agents with this bearer token (from `wald-token`).
+# Who drives Rudel. Rudel logs every halt/resume to Wald's decision log, titled
+# "Fleet halted by <name>" (or "<agent> halted"). `wald_slug` is recorded as the decision's
+# `decided_by`; Wald itself records the Wald token's identity as `recorded_by`.
+[lead]
+name = "Nina"
+# wald_slug = "nina"
+
+# Wald, the pack's territory. Rudel reads the agent directory (GET /agents), the work board,
+# the decision log, search and wiki pages for the Lab screen, and appends halt/resume records
+# to the decision log, all with this bearer token (from `wald-token`). The browser never
+# talks to Wald directly.
 [wald]
 url = "http://wald.example:8000"
 token = "env:WALD_TOKEN"
