@@ -1,12 +1,15 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
-  import { getJson, type PackEntry } from '../lib/api'
+  import { getJson, type PackEntry, type PackResponse } from '../lib/api'
   import { href } from '../lib/router.svelte'
+  import AgentHalt from './AgentHalt.svelte'
+  import FleetHalt from './FleetHalt.svelte'
 
   const POLL_MS = 20_000
 
   let agents = $state<PackEntry[]>([])
   let waldError = $state<string | null>(null)
+  let workError = $state<string | null>(null)
   let loadError = $state<string | null>(null)
   let loaded = $state(false)
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -21,13 +24,11 @@
     ctrl = c
     const id = ++seq
     try {
-      const res = await getJson<{ agents: PackEntry[]; wald_error: string | null }>(
-        '/api/pack',
-        c.signal,
-      )
+      const res = await getJson<PackResponse>('/api/pack', c.signal)
       if (id !== seq || c.signal.aborted) return
       agents = res.agents
       waldError = res.wald_error
+      workError = res.work_error ?? null
       loadError = null
     } catch (err) {
       if (id !== seq || c.signal.aborted) return
@@ -82,39 +83,67 @@
 
   {#if loadError}<div class="card error-text small">Couldn't load: {loadError}</div>{/if}
   {#if waldError}<div class="card small muted">{waldError}</div>{/if}
+  {#if workError}<div class="card small muted">Work board unavailable: {workError}</div>{/if}
   {#if !loaded}<p class="muted">Calling the pack…</p>{/if}
+
+  {#if loaded && agents.length}<FleetHalt {agents} onDone={refresh} />{/if}
 
   <div class="grid">
     {#each agents as a (a.slug)}
       {@const linkable = a.reachable}
       {@const runtime = runtimeLabel(a)}
-      <svelte:element
-        this={linkable ? 'a' : 'div'}
-        href={linkable ? href({ name: 'agent', slug: a.slug }) : undefined}
-        class="card tile"
-        class:off={!a.online}
-      >
-        <div class="row">
-          <span class="dot" class:on={a.online} class:busy={a.busy}></span>
-          <strong class="grow name">{a.name}</strong>
-          {#if a.pending_asks}<span class="pill accent">{a.pending_asks} ask{a.pending_asks === 1 ? '' : 's'}</span>{/if}
-        </div>
-        {#if a.description}<p class="desc small muted">{truncate(a.description)}</p>{/if}
-        <div class="pills">
-          {#if a.status !== 'active'}<span class="pill bad">{a.status}</span>{/if}
-          {#if !a.reachable}
-            <span class="pill bad">unreachable</span>
-          {:else if !a.online}
-            <span class="pill bad">offline</span>
-          {:else if a.busy}
-            <span class="pill warn">busy</span>
-          {:else if a.busy === false}
-            <span class="pill ok">idle</span>
+      {@const current = a.work?.[0]}
+      <div class="card tile" class:off={!a.online} class:halted={a.halt?.halted}>
+        <svelte:element
+          this={linkable ? 'a' : 'div'}
+          href={linkable ? href({ name: 'agent', slug: a.slug }) : undefined}
+          class="tilelink"
+        >
+          <div class="row">
+            <span class="dot" class:on={a.online} class:busy={a.busy}></span>
+            <strong class="grow name">{a.name}</strong>
+            {#if a.pending_asks}<span class="pill accent">{a.pending_asks} ask{a.pending_asks === 1 ? '' : 's'}</span>{/if}
+          </div>
+          {#if a.description}<p class="desc small muted">{truncate(a.description)}</p>{/if}
+          <div class="pills">
+            {#if a.halt?.halted}<span class="pill bad">halted</span>{/if}
+            {#if a.status !== 'active'}<span class="pill bad">{a.status}</span>{/if}
+            {#if !a.reachable}
+              <span class="pill bad">unreachable</span>
+            {:else if !a.online}
+              <span class="pill bad">offline</span>
+            {:else if a.busy}
+              <span class="pill warn">busy</span>
+            {:else if a.busy === false}
+              <span class="pill ok">idle</span>
+            {/if}
+            {#if runtime}<span class="pill">{runtime}</span>{/if}
+          </div>
+          {#if a.halt?.halted && a.halt.reason}
+            <p class="small err halt-reason">Halted: {a.halt.reason}</p>
           {/if}
-          {#if runtime}<span class="pill">{runtime}</span>{/if}
-        </div>
-        {#if a.error}<p class="small muted err">{a.error}</p>{/if}
-      </svelte:element>
+          {#if a.error}<p class="small muted err">{a.error}</p>{/if}
+        </svelte:element>
+        {#if current}
+          <p class="small work">
+            <span class="pill" class:warn={current.status === 'blocked'}>
+              {current.status === 'blocked' ? 'blocked' : 'working on'}
+            </span>
+            {#if current.url}
+              <a href={current.url} target="_blank" rel="noopener noreferrer">{current.title}</a>
+            {:else}
+              {current.title}
+            {/if}
+            {#if current.blocked_on}<span class="muted"> — on {current.blocked_on}</span>{/if}
+            {#if (a.work?.length ?? 0) > 1}
+              <a class="muted" href={href({ name: 'lab', tab: 'work' })}>+{(a.work?.length ?? 1) - 1} more</a>
+            {/if}
+          </p>
+        {/if}
+        {#if a.reachable && a.online}
+          <div class="actions"><AgentHalt agent={a} onDone={refresh} /></div>
+        {/if}
+      </div>
     {/each}
   </div>
 </section>
@@ -132,12 +161,33 @@
   .tile {
     display: flex;
     flex-direction: column;
+    gap: 0.5rem;
+  }
+  .tilelink {
+    display: flex;
+    flex-direction: column;
     gap: 0.4rem;
     color: inherit;
     text-decoration: none;
   }
-  a.tile:active {
+  .tile:has(a.tilelink:active) {
     border-color: var(--accent);
+  }
+  .tile.halted {
+    border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
+  }
+  .halt-reason {
+    color: var(--danger);
+  }
+  .work {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    justify-content: flex-end;
   }
   .tile.off {
     opacity: 0.7;
