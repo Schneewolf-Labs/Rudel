@@ -23,6 +23,26 @@ export interface AgentOverride {
   timeoutMs?: number
 }
 
+/**
+ * An egirl checkout that one or more agents run from (`[[installs]]`), for Update all.
+ * Static config only: a request can name an install, never change one.
+ */
+export interface InstallConfig {
+  name: string
+  /** Absolute path of the egirl checkout on its host. */
+  path: string
+  /** What to fast-forward to after `git fetch origin`. */
+  ref: string
+  /** ssh destination (`user@host` or an ssh config alias); null for this host. */
+  host: string | null
+  /** Agent slugs that run from this checkout, drained one at a time in this order. */
+  agents: string[]
+  /** The bun binary on that host (`bun` on PATH by default). */
+  bun: string
+  /** `timeout_s` sent with `POST /drain`: how long an agent may take to go idle. */
+  drainTimeoutS: number
+}
+
 export interface RudelConfig {
   server: {
     host: string
@@ -53,6 +73,8 @@ export interface RudelConfig {
   /** Per-agent timeout for fan-out calls (asks, pack overview) and proxied non-chat requests. */
   agentTimeoutMs: number
   agents: Record<string, AgentOverride>
+  /** Checkouts Update all pulls and restarts agents from, in config order. */
+  installs: InstallConfig[]
 }
 
 export class ConfigError extends Error {
@@ -130,6 +152,87 @@ function httpUrl(v: string, path: string): string {
     throw new ConfigError(`${path} must not include a query string or fragment`)
   }
   return v.replace(/\/+$/, '')
+}
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point
+const CONTROL_RE = /[\u0000-\u001f\u007f]/
+/** A git ref Rudel will pass to git: `origin/main`, `v1.2.0`, `origin/release-1.x`. */
+const REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/
+/** An ssh destination: `host`, `user@host`, an IPv4 address or an ssh config alias. */
+const SSH_DEST_RE = /^(?:[A-Za-z_][A-Za-z0-9_.-]*@)?[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/
+
+export const DEFAULT_INSTALL_REF = 'origin/main'
+export const DEFAULT_DRAIN_TIMEOUT_S = 3600
+
+function gitRef(v: string, path: string): string {
+  if (
+    !REF_RE.test(v) ||
+    v.includes('..') ||
+    v.includes('//') ||
+    v.endsWith('/') ||
+    v.endsWith('.') ||
+    v.endsWith('.lock')
+  ) {
+    throw new ConfigError(`${path}: "${v}" is not a ref Rudel accepts (e.g. origin/main)`)
+  }
+  return v
+}
+
+function parseInstalls(v: unknown): InstallConfig[] {
+  if (v === undefined) return []
+  if (!Array.isArray(v)) throw new ConfigError('installs must be an array of tables ([[installs]])')
+  const names = new Set<string>()
+  const owner = new Map<string, string>()
+  return v.map((raw, i) => {
+    const p = `installs[${i}]`
+    if (!isTable(raw)) throw new ConfigError(`${p} must be a table`)
+    const name = str(raw.name, `${p}.name`)
+    if (!name || !SLUG_RE.test(name)) throw new ConfigError(`${p}.name: a short slug is required`)
+    if (names.has(name)) throw new ConfigError(`installs: "${name}" is listed twice`)
+    names.add(name)
+    const at = `installs.${name}`
+
+    const path = str(raw.path, `${at}.path`)
+    if (!path || !isAbsolute(path) || CONTROL_RE.test(path)) {
+      throw new ConfigError(`${at}.path must be an absolute path to the egirl checkout`)
+    }
+    const ref = gitRef(str(raw.ref, `${at}.ref`) ?? DEFAULT_INSTALL_REF, `${at}.ref`)
+
+    const host = str(raw.host, `${at}.host`)?.trim() || null
+    if (host !== null && !SSH_DEST_RE.test(host)) {
+      throw new ConfigError(`${at}.host must be an ssh destination like user@192.168.1.10`)
+    }
+
+    const bun = str(raw.bun, `${at}.bun`) ?? 'bun'
+    if (CONTROL_RE.test(bun) || (bun !== 'bun' && !isAbsolute(bun))) {
+      throw new ConfigError(`${at}.bun must be an absolute path to bun (or omitted for PATH)`)
+    }
+
+    if (!Array.isArray(raw.agents) || raw.agents.length === 0) {
+      throw new ConfigError(`${at}.agents must list the agent slugs that run from it`)
+    }
+    const agents: string[] = []
+    for (const a of raw.agents) {
+      if (typeof a !== 'string' || !SLUG_RE.test(a)) {
+        throw new ConfigError(`${at}.agents: "${String(a)}" is not a valid slug`)
+      }
+      const other = owner.get(a)
+      if (other) throw new ConfigError(`agent "${a}" is in both installs ${other} and ${name}`)
+      owner.set(a, name)
+      agents.push(a)
+    }
+
+    return {
+      name,
+      path,
+      ref,
+      host,
+      agents,
+      bun,
+      drainTimeoutS:
+        num(raw.drain_timeout_s, `${at}.drain_timeout_s`, 1, 86_400) ?? DEFAULT_DRAIN_TIMEOUT_S,
+    }
+  })
 }
 
 /** Build a validated config from parsed TOML. `baseDir` resolves relative paths. */
@@ -214,6 +317,7 @@ export function parseConfig(raw: unknown, env: Env = process.env, baseDir = proc
     lead: { name: leadName, waldSlug: leadSlug },
     agentTimeoutMs: num(raw.agent_timeout_ms, 'agent_timeout_ms', 100, 60_000) ?? 4000,
     agents,
+    installs: parseInstalls(raw.installs),
   }
   return config
 }
