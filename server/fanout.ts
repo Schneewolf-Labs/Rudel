@@ -130,6 +130,28 @@ export interface AgentInfoSummary {
   features: string[]
 }
 
+/** The build a process runs (`GET /info` `version`, egirl #358). */
+export interface AgentVersion {
+  release: string | null
+  /** Short git commit the process runs; null when the build doesn't know it. */
+  commit: string | null
+  /** When the process started (epoch ms). */
+  started_at: number | null
+}
+
+/** Read `version` from an /info body; null for an egirl from before #358. */
+export function parseVersion(info: unknown): AgentVersion | null {
+  if (typeof info !== 'object' || info === null) return null
+  const v = (info as Record<string, unknown>).version
+  if (typeof v !== 'object' || v === null) return null
+  const o = v as Record<string, unknown>
+  return {
+    release: typeof o.release === 'string' && o.release ? o.release : null,
+    commit: typeof o.commit === 'string' && /^[0-9a-f]{4,40}$/i.test(o.commit) ? o.commit : null,
+    started_at: typeof o.started_at === 'number' ? o.started_at : null,
+  }
+}
+
 /** egirl's halt switch (`GET /halt`, egirl #354). */
 export interface HaltState {
   halted: boolean
@@ -173,6 +195,8 @@ export interface PackEntry extends PackAgent {
   halt: HaltState | null
   /** False when the agent answered 404 to GET /halt: its egirl predates the ripcord. */
   halt_supported: boolean | null
+  /** The build it runs, from /info; null when offline or on an egirl from before #358. */
+  version: AgentVersion | null
   error: string | null
 }
 
@@ -197,6 +221,7 @@ async function probe(t: AgentTarget): Promise<PackEntry> {
     pending_asks: null,
     halt: null,
     halt_supported: null,
+    version: null,
     error: t.agent.reachable ? null : t.agent.unreachable_reason,
   }
   if (!t.agent.reachable) return base
@@ -229,6 +254,7 @@ async function probe(t: AgentTarget): Promise<PackEntry> {
   const entry: PackEntry = {
     ...base,
     online: true,
+    version: parseVersion(info),
     info: {
       name: typeof info.name === 'string' ? info.name : null,
       operator,

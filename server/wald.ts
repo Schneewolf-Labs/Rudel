@@ -5,7 +5,7 @@
  *   GET  /agents                       the directory (directory.ts)
  *   GET  /work?status=&limit=          the work board
  *   GET  /decisions?limit=             the decision log
- *   POST /decisions                    append a decision (halt/resume records)
+ *   POST /decisions                    append a decision (halt/resume and update records)
  *   GET  /search?q=&top_k=             hybrid search across wiki, resources, agents, decisions
  *   GET  /wiki, GET /wiki/{slug}       wiki pages (the list maps search hits to slugs)
  *   GET  /resources, /resources/{slug} resource entries (connection/auth never leave the server)

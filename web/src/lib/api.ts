@@ -33,13 +33,168 @@ export interface PackEntry extends PackAgent {
   halt_supported: boolean | null
   /** The agent's in-progress / blocked items on Wald's work board. */
   work?: WorkItem[]
+  /** The build it runs (/info version); null when offline or on an egirl without it. */
+  version?: AgentVersion | null
+  /** The [[installs]] checkout it runs from, or null when it isn't on one. */
+  install?: { name: string; head: string | null; head_error: string | null } | null
+  /** True: it runs a different commit than its checkout has on disk. Null: unknown. */
+  stale?: boolean | null
   error: string | null
+}
+
+export interface AgentVersion {
+  release: string | null
+  commit: string | null
+  started_at: number | null
 }
 
 export interface PackResponse {
   agents: PackEntry[]
   wald_error: string | null
   work_error?: string | null
+  update_running?: boolean
+}
+
+// --- Update all (server/update.ts) ---
+
+export type UpdateAgentState =
+  | 'waiting'
+  | 'draining'
+  | 'restarting'
+  | 'updated'
+  | 'skipped'
+  | 'needs_manual_restart'
+  | 'failed'
+
+export type InstallStatus =
+  | 'waiting'
+  | 'updating'
+  | 'refused'
+  | 'rolled_back'
+  | 'failed'
+  | 'draining'
+  | 'done'
+  | 'stopped'
+  | 'cancelled'
+
+export type UpdateStatus = 'running' | 'succeeded' | 'partial' | 'stopped' | 'cancelled'
+
+export interface UpdateAgentRun {
+  agent: string
+  agent_name: string
+  state: UpdateAgentState
+  detail: string | null
+  from_commit: string | null
+  to_commit: string | null
+  started_at: number | null
+  ended_at: number | null
+}
+
+export interface UpdateInstallRun {
+  name: string
+  host: string
+  path: string
+  ref: string
+  status: InstallStatus
+  detail: string | null
+  old_commit: string | null
+  new_commit: string | null
+  log: Array<{ at: number; text: string }>
+  agents: UpdateAgentRun[]
+  started_at: number | null
+  ended_at: number | null
+}
+
+export interface LogResult {
+  logged: boolean
+  decision_id: string | null
+  log_error: string | null
+}
+
+export interface UpdateJob {
+  id: string
+  status: UpdateStatus
+  by: string
+  started_at: number
+  ended_at: number | null
+  stopped_reason: string | null
+  cancel_requested: boolean
+  installs: UpdateInstallRun[]
+  wald: { start: LogResult | null; end: LogResult | null }
+}
+
+export interface InstallSummary {
+  name: string
+  host: string
+  path: string
+  ref: string
+  agents: string[]
+}
+
+export interface UpdateView {
+  job: UpdateJob | null
+  installs: InstallSummary[]
+}
+
+/** What POST /api/fleet/update wants in `confirm` (server/update.ts UPDATE_CONFIRM). */
+export const UPDATE_CONFIRM = 'update-all'
+
+export const UPDATE_STATE_LABEL: Record<UpdateAgentState, string> = {
+  waiting: 'waiting',
+  draining: 'draining (waiting for idle)',
+  restarting: 'restarting',
+  updated: 'updated',
+  skipped: 'skipped',
+  needs_manual_restart: 'needs a manual restart',
+  failed: 'failed',
+}
+
+export function updateStateTone(s: UpdateAgentState): 'ok' | 'warn' | 'bad' | '' {
+  if (s === 'updated') return 'ok'
+  if (s === 'failed') return 'bad'
+  if (s === 'skipped' || s === 'needs_manual_restart' || s === 'draining' || s === 'restarting') {
+    return 'warn'
+  }
+  return ''
+}
+
+export function installTone(s: InstallStatus): 'ok' | 'warn' | 'bad' | '' {
+  if (s === 'done') return 'ok'
+  if (s === 'failed' || s === 'stopped' || s === 'rolled_back') return 'bad'
+  if (s === 'refused' || s === 'cancelled' || s === 'updating' || s === 'draining') return 'warn'
+  return ''
+}
+
+/** First 7 hex digits, as the server shows commits. */
+export function shortCommit(c: string | null | undefined): string {
+  return c ? c.slice(0, 7) : '?'
+}
+
+/** "1m 05s" for a span in ms; '' when it hasn't started. */
+export function duration(from: number | null, to: number | null, now = Date.now()): string {
+  if (from === null) return ''
+  const s = Math.max(0, Math.round(((to ?? now) - from) / 1000))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`
+}
+
+export function getUpdate(signal?: AbortSignal): Promise<UpdateView> {
+  return getJson<UpdateView>('/api/fleet/update', signal)
+}
+
+export function startUpdate(installs?: string[]): Promise<{ job: UpdateJob }> {
+  return postJson<{ job: UpdateJob }>('/api/fleet/update', {
+    confirm: UPDATE_CONFIRM,
+    ...(installs && { installs }),
+  })
+}
+
+export async function cancelUpdate(): Promise<{ job: UpdateJob }> {
+  const res = await request('DELETE', '/api/fleet/update')
+  if (!res.ok) throw await errorOf(res)
+  return (await res.json()) as { job: UpdateJob }
 }
 
 export interface HaltState {

@@ -1,5 +1,6 @@
 /** Fake egirl and Wald servers on port 0 for the server tests. */
 import type { Server } from 'bun'
+import type { AppDeps } from '../server/app'
 import { parseConfig, type RudelConfig } from '../server/config'
 
 export interface FakeEgirlOptions {
@@ -23,6 +24,13 @@ export interface FakeEgirlOptions {
   halt?: { halted: boolean; reason?: string | null }
   /** Answer every /halt and /resume request with this status (e.g. 403 for a chat token). */
   haltStatus?: number
+  /** `/info` version (egirl #358). Unset: an older egirl with no version. Mutable. */
+  version?: { release?: string; commit: string | null; started_at?: number }
+  /**
+   * Drain (egirl #358). Unset: /drain is a 404. Set: POST /drain opens a drain, and after
+   * `restartMs` the "process" comes back running `restartTo`.
+   */
+  drain?: { restartTo: string; restartMs?: number }
 }
 
 export interface FakeEgirl {
@@ -36,13 +44,14 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 export function fakeEgirl(opts: FakeEgirlOptions): FakeEgirl {
   const requests: FakeEgirl['requests'] = []
+  const drainState = { active: false, generation: 0, outcome: null as string | null }
   const server = Bun.serve({
     port: 0,
     hostname: '127.0.0.1',
     idleTimeout: 30,
     async fetch(req) {
       const url = new URL(req.url)
-      const body = req.method === 'POST' ? await req.text() : ''
+      const body = req.method === 'POST' || req.method === 'DELETE' ? await req.text() : ''
       requests.push({
         method: req.method,
         path: url.pathname + url.search,
@@ -57,6 +66,26 @@ export function fakeEgirl(opts: FakeEgirlOptions): FakeEgirl {
         return Response.json({ error: 'unauthorized' }, { status: 401 })
       }
       const p = url.pathname
+      if (p === '/drain') {
+        const d = opts.drain
+        if (!d) return Response.json({ error: 'not found' }, { status: 404 })
+        const st = drainState
+        if (req.method === 'POST') {
+          st.active = true
+          st.generation += 1
+          st.outcome = null
+          setTimeout(() => {
+            if (!st.active) return
+            st.active = false
+            st.outcome = 'restarted'
+            if (opts.version) opts.version.commit = d.restartTo
+          }, d.restartMs ?? 30)
+        } else if (req.method === 'DELETE' && st.active) {
+          st.active = false
+          st.outcome = 'cancelled'
+        }
+        return Response.json({ ...st, draining_here: st.active, waiting_on: [] })
+      }
       if (p === '/halt' || p === '/resume') {
         if (opts.haltStatus) {
           return Response.json({ error: 'admin scope required' }, { status: opts.haltStatus })
@@ -84,6 +113,7 @@ export function fakeEgirl(opts: FakeEgirlOptions): FakeEgirl {
           api: { version: 1, features: opts.features ?? ['chat.stream', 'sessions', 'asks'] },
           model: opts.model ?? 'fake-27b',
           context_managed_by: opts.contextManagedBy ?? null,
+          ...(opts.version && { version: { release: '1.0.0', started_at: 1, ...opts.version } }),
         })
       }
       if (p === '/asks') {
@@ -262,10 +292,10 @@ export function testConfig(raw: Record<string, unknown>): RudelConfig {
 }
 
 /** Start a rudel on port 0 and log in. */
-export async function rudelWithLogin(raw: Record<string, unknown>) {
+export async function rudelWithLogin(raw: Record<string, unknown>, deps: AppDeps = {}) {
   const { startServer } = await import('../server/index')
   const config = testConfig({ server: { port: 0, static_dir: '/nonexistent' }, ...raw })
-  const { server } = startServer(config)
+  const { server, app } = startServer(config, deps)
   const base = `http://127.0.0.1:${server.port}`
   const res = await fetch(`${base}/auth/login`, {
     method: 'POST',
@@ -279,7 +309,9 @@ export async function rudelWithLogin(raw: Record<string, unknown>) {
       headers: { cookie, 'content-type': 'application/json', 'x-rudel': '1', ...headers },
       body: body === undefined ? undefined : JSON.stringify(body),
     })
-  return { base, cookie, get, post, stop: () => server.stop(true) }
+  const del = (path: string, headers: Record<string, string> = {}) =>
+    fetch(`${base}${path}`, { method: 'DELETE', headers: { cookie, 'x-rudel': '1', ...headers } })
+  return { base, cookie, get, post, del, app, stop: () => server.stop(true) }
 }
 
 /** A ServerLike stub for calling app.fetch directly. */

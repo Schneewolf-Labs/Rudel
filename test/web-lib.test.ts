@@ -218,3 +218,21 @@ describe('lab and ripcord helpers', () => {
     expect(html).toContain('&lt;script&gt;')
   })
 })
+
+describe('update helpers', () => {
+  test('duration, shortCommit, tones', async () => {
+    const { duration, shortCommit, updateStateTone, installTone } = await import(
+      '../web/src/lib/api'
+    )
+    expect(duration(null, null)).toBe('')
+    expect(duration(0, 5_000)).toBe('5s')
+    expect(duration(0, 65_000)).toBe('1m 05s')
+    expect(duration(0, 3_660_000)).toBe('1h 01m')
+    expect(shortCommit('abcdef0123456')).toBe('abcdef0')
+    expect(shortCommit(null)).toBe('?')
+    expect(updateStateTone('updated')).toBe('ok')
+    expect(updateStateTone('failed')).toBe('bad')
+    expect(updateStateTone('needs_manual_restart')).toBe('warn')
+    expect(installTone('rolled_back')).toBe('bad')
+  })
+})

@@ -4,6 +4,7 @@
   import { href } from '../lib/router.svelte'
   import AgentHalt from './AgentHalt.svelte'
   import FleetHalt from './FleetHalt.svelte'
+  import FleetUpdate from './FleetUpdate.svelte'
 
   const POLL_MS = 20_000
 
@@ -87,6 +88,7 @@
   {#if !loaded}<p class="muted">Calling the pack…</p>{/if}
 
   {#if loaded && agents.length}<FleetHalt {agents} onDone={refresh} />{/if}
+  {#if loaded}<FleetUpdate onDone={refresh} />{/if}
 
   <div class="grid">
     {#each agents as a (a.slug)}
@@ -118,6 +120,18 @@
               <span class="pill ok">idle</span>
             {/if}
             {#if runtime}<span class="pill">{runtime}</span>{/if}
+            {#if a.version?.commit}
+              <span class="pill mono" title={a.version.release ? `egirl ${a.version.release}` : undefined}>
+                {a.version.commit.slice(0, 7)}
+              </span>
+            {/if}
+            {#if a.stale}
+              <span class="pill warn" title={`checkout ${a.install?.name} is at ${a.install?.head}`}>
+                stale → {a.install?.head?.slice(0, 7)}
+              </span>
+            {:else if a.install && !a.install.head && a.version?.commit}
+              <span class="pill" title={a.install.head_error ?? undefined}>checkout unknown</span>
+            {/if}
           </div>
           {#if a.halt?.halted && a.halt.reason}
             <p class="small err halt-reason">Halted: {a.halt.reason}</p>
@@ -194,6 +208,9 @@
   }
   .name {
     font-size: 1.05rem;
+  }
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
   .desc {
     margin: 0;
