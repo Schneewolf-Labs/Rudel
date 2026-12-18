@@ -28,7 +28,7 @@ password = "env:RUDEL_PASSWORD"
 session_ttl_hours = 720
 # secure_cookie = true   # defaults to true when [server.tls] is set
 
-# Who drives Rudel. Rudel logs every halt/resume to Wald's decision log, titled
+# Who drives Rudel. Rudel logs every halt/resume and update to Wald's decision log, titled
 # "Fleet halted by <name>" (or "<agent> halted"). `wald_slug` is recorded as the decision's
 # `decided_by`; Wald itself records the Wald token's identity as `recorded_by`.
 [lead]
@@ -58,3 +58,37 @@ token = "env:EMMA_TOKEN"
 endpoint = "http://luna.example:3000"
 token = "env:LUNA_TOKEN"
 timeout_ms = 6000
+
+# Update all (Pack screen). Each [[installs]] entry is an egirl checkout and the agents that
+# run from it. Rudel pulls `ref`, typechecks, then restarts those agents one at a time with
+# egirl's drain (each restarts once it is idle). Static config only: the request just names
+# which installs to update. Every command runs as an argv (no shell on this host); a remote
+# install runs it over `ssh -o BatchMode=yes -o ConnectTimeout=10 <host> --`, so that host
+# needs key-based ssh from Rudel's user and an sh-compatible login shell.
+#
+# Agents' services must restart on a clean exit (systemd Restart=always, launchd KeepAlive):
+# a drained egirl exits 0 and relies on its supervisor to start it again.
+#
+#   name             label shown in Rudel and in Wald's decision log
+#   path             the checkout (absolute path on its host)
+#   ref              what to fast-forward to after `git fetch origin` (default "origin/main")
+#   host             ssh destination; omit for this host
+#   agents           agent slugs that run from this checkout, restarted in this order
+#   bun              bun binary on that host (default "bun" on PATH; non-login ssh shells
+#                    often don't have ~/.bun/bin on PATH, so set it for remote installs)
+#   drain_timeout_s  how long an agent may take to go idle before its drain gives up
+#                    (default 3600). Rudel waits that plus 5 minutes for it to come back.
+
+[[installs]]
+name = "sabre"
+path = "/srv/egirl"
+agents = ["emma", "luna"]
+
+[[installs]]
+name = "kestrel"
+path = "/home/enakamura/egirl"
+host = "enakamura@192.168.72.114"
+ref = "origin/main"
+bun = "/home/enakamura/.bun/bin/bun"
+agents = ["nova"]
+drain_timeout_s = 1800
