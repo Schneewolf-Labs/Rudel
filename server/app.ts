@@ -17,6 +17,7 @@ import type { RudelConfig } from './config'
 import { DirectoryService } from './directory'
 import { collectAsks, collectPack } from './fanout'
 import { agentHalt, FLEET_CONFIRM, fleetHalt, type HaltAction, parseHaltBody } from './halt'
+import { attachInstalls } from './installs'
 import {
   attachWork,
   LabService,
@@ -26,9 +27,11 @@ import {
   waldFailure,
 } from './lab'
 import { BodyTooLargeError, proxyToAgent, readBodyCapped } from './proxy'
+import { parseUpdateBody, type UpdateDeps, UpdateService } from './update'
 
 const MAX_LOGIN_BODY_BYTES = 4096
 const MAX_HALT_BODY_BYTES = 8192
+const MAX_UPDATE_BODY_BYTES = 8192
 
 /** `POST /api/agents/<slug>/halt|resume`: handled by Rudel (it logs to Wald), not proxied. */
 const AGENT_HALT_RE = /^\/api\/agents\/([a-z0-9][a-z0-9_-]*)\/(halt|resume)$/i
@@ -75,9 +78,19 @@ function withSecurity(res: Response): Response {
   return res
 }
 
-export function createApp(config: RudelConfig, directory = new DirectoryService(config)) {
+export interface AppDeps {
+  /** Command runner, agent client and timings for Update all (tests pass fakes). */
+  update?: UpdateDeps
+}
+
+export function createApp(
+  config: RudelConfig,
+  directory = new DirectoryService(config),
+  deps: AppDeps = {},
+) {
   const limiter = new LoginLimiter()
   const lab = new LabService(config.wald, directory)
+  const updates = new UpdateService(config, directory, deps.update)
 
   /** Read a small JSON body; an empty body is `null`. Returns a Response on bad input. */
   async function readJsonBody(req: Request, max: number): Promise<unknown | Response> {
@@ -155,9 +168,33 @@ export function createApp(config: RudelConfig, directory = new DirectoryService(
     return json(404, { error: 'not found' })
   }
 
+  /** `/api/fleet/update`: start (POST), read (GET) or cancel (DELETE) the Update all job. */
+  async function fleetUpdate(req: Request): Promise<Response> {
+    const installs = config.installs.map((i) => ({
+      name: i.name,
+      host: i.host ?? 'local',
+      path: i.path,
+      ref: i.ref,
+      agents: i.agents,
+    }))
+    if (req.method === 'GET') return json(200, { job: updates.current(), installs })
+    if (req.method === 'DELETE') {
+      if (!updates.cancel()) return json(409, { error: 'no update is running' })
+      return json(200, { job: updates.current() })
+    }
+    if (req.method !== 'POST') return json(405, { error: 'method not allowed' })
+    const raw = await readJsonBody(req, MAX_UPDATE_BODY_BYTES)
+    if (raw instanceof Response) return raw
+    const chosen = parseUpdateBody(raw, config)
+    if (typeof chosen === 'string') return json(400, { error: chosen })
+    const job = updates.start(chosen)
+    if (!job) return json(409, { error: 'an update is already running', job: updates.current() })
+    return json(202, { job })
+  }
+
   async function pack(): Promise<Response> {
     const dir = await directory.get()
-    const [overview, work] = await Promise.all([
+    const [overview, work, heads] = await Promise.all([
       collectPack(dir),
       config.wald
         ? lab.workByOwner().then(
@@ -165,8 +202,14 @@ export function createApp(config: RudelConfig, directory = new DirectoryService(
             (err: unknown) => ({ ok: false as const, error: waldFailure(err).error }),
           )
         : Promise.resolve({ ok: false as const, error: null }),
+      updates.heads.get(),
     ])
-    return json(200, attachWork(overview, work))
+    const withWork = attachWork(overview, work)
+    return json(200, {
+      ...withWork,
+      agents: attachInstalls(withWork.agents, config.installs, heads),
+      update_running: updates.running(),
+    })
   }
 
   async function login(req: Request, server: ServerLike): Promise<Response> {
@@ -216,6 +259,7 @@ export function createApp(config: RudelConfig, directory = new DirectoryService(
       return json(200, { agents: dir.targets.map((t) => t.agent), wald_error: dir.wald_error })
     }
     if (req.method === 'GET' && p === '/api/pack') return pack()
+    if (p === '/api/fleet/update') return fleetUpdate(req)
     if (req.method === 'GET' && p === '/api/asks') {
       return json(200, await collectAsks(await directory.get()))
     }
@@ -292,6 +336,7 @@ export function createApp(config: RudelConfig, directory = new DirectoryService(
 
   return {
     directory,
+    updates,
     async fetch(req: Request, server: ServerLike): Promise<Response> {
       try {
         return withSecurity(await handle(req, server))

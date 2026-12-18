@@ -38,9 +38,14 @@ export function postJson<T>(
   return requestJson<T>(target, 'POST', path, body, signal)
 }
 
+/** DELETE a route on the agent. Same errors as getJson. */
+export function deleteJson<T>(target: AgentTarget, path: string, signal?: AbortSignal): Promise<T> {
+  return requestJson<T>(target, 'DELETE', path, undefined, signal)
+}
+
 async function requestJson<T>(
   target: AgentTarget,
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'DELETE',
   path: string,
   body: unknown,
   signal?: AbortSignal,

@@ -2,11 +2,11 @@
 /** `bun server/index.ts [--config rudel.toml]`: start the rudel server. */
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createApp } from './app'
+import { type AppDeps, createApp } from './app'
 import { ConfigError, configPath, loadConfig, type RudelConfig } from './config'
 
-export function startServer(config: RudelConfig) {
-  const app = createApp(config)
+export function startServer(config: RudelConfig, deps: AppDeps = {}) {
+  const app = createApp(config, undefined, deps)
   const server = Bun.serve({
     hostname: config.server.host,
     port: config.server.port,
